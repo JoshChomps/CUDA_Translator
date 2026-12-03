@@ -1,0 +1,8 @@
+.version 7.8
+.target sm_80
+.address_size 64
+.const .v2 .f32 cv = 1.5;
+.visible .entry k(.param .u64 p)
+{
+    ret;
+}

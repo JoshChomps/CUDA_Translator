@@ -1,0 +1,23 @@
+// A global atomic whose address is the same in every thread, in a block that
+// only threads 0 and 1 reach: it must not be turned into a shared counter,
+// because the barriers that needs would not be reached by the other threads.
+.version 7.8
+.target sm_80
+.address_size 64
+.visible .entry k(
+	.param .u64 .ptr .align 1 k_param_0
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<3>;
+	.reg .b64 	%rd<3>;
+	ld.param.b64 	%rd1, [k_param_0];
+	cvta.to.global.u64 	%rd2, %rd1;
+	mov.u32 	%r1, %tid.x;
+	setp.ge.u32 	%p1, %r1, 2;
+	@%p1 bra 	$L_done;
+$L_hit:
+	atom.global.add.u32 	%r2, [%rd2], 1;
+$L_done:
+	ret;
+}

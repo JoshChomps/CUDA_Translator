@@ -28,6 +28,21 @@ class WarpToWavefrontPass:
 
     def run_on_kernel(self, kernel: Kernel) -> None:
         """Process all basic blocks within a compute kernel."""
+        kernel.wavefront_size = self.target_wavefront_size
+        if self.target_wavefront_size == 64:
+            if self.enable_dual_warp_coalescing:
+                kernel.dual_warp_coalesced = True
+                kernel.masked_half_wavefront = False
+            else:
+                # No half-wavefront mask: `if ((tid_x % 64) >= 32) return;` dropped
+                # threads 32..63 of every 64, so a block of 64 did half its work.
+                # Warp-level shuffles already stay within 32-lane segments (width 32).
+                kernel.masked_half_wavefront = False
+                kernel.dual_warp_coalesced = False
+        else:
+            kernel.masked_half_wavefront = False
+            kernel.dual_warp_coalesced = False
+
         for block in kernel.blocks:
             new_instructions = []
             for inst in block.instructions:

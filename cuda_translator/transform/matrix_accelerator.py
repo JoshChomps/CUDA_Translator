@@ -32,18 +32,32 @@ class MatrixAcceleratorPass:
         for block in kernel.blocks:
             for inst in block.instructions:
                 if isinstance(inst, CooperativeMatrixLoadInst):
-                    # Bind fragment type
+                    # Bind fragment type based on parsed instruction dimensions and role
+                    inst_rows = getattr(inst, "rows", 16)
+                    inst_cols = getattr(inst, "cols", 16)
+                    if (inst_rows, inst_cols) != (16, 16):
+                        rows, cols = inst_rows, inst_cols
+                    elif inst.role == "matrix_b":
+                        rows, cols = self.tile_k, self.tile_n
+                    elif inst.role == "accumulator":
+                        rows, cols = self.tile_m, self.tile_n
+                    else:
+                        rows, cols = self.tile_m, self.tile_k
                     kernel.registers[inst.dest_frag] = CooperativeMatrixType(
-                        element_type=F16,
-                        rows=self.tile_m,
-                        cols=self.tile_k,
-                        use="matrix_a"
+                        element_type=inst.element_type,
+                        rows=rows,
+                        cols=cols,
+                        use=inst.role
                     )
                 elif isinstance(inst, CooperativeMatrixMulAddInst):
-                    # Accumulator fragment
+                    # Accumulator fragment: infer (M, N) from registered A/B fragments if present
+                    reg_a = kernel.registers.get(inst.frag_a)
+                    reg_b = kernel.registers.get(inst.frag_b)
+                    rows = reg_a.rows if isinstance(reg_a, CooperativeMatrixType) else self.tile_m
+                    cols = reg_b.cols if isinstance(reg_b, CooperativeMatrixType) else self.tile_n
                     kernel.registers[inst.dest_frag] = CooperativeMatrixType(
                         element_type=F32,
-                        rows=self.tile_m,
-                        cols=self.tile_n,
+                        rows=rows,
+                        cols=cols,
                         use="accumulator"
                     )

@@ -1,0 +1,1 @@
+cuda_translator.frontend.ptx_parser.PTXParserError: Packed type 'f32x2' is not supported for instruction 'fma' at L6:5

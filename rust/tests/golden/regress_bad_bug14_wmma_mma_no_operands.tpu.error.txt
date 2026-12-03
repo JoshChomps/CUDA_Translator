@@ -1,0 +1,1 @@
+cuda_translator.frontend.ptx_parser.PTXParserError: Arguments mismatch for instruction 'wmma.mma': no operands at L6:5

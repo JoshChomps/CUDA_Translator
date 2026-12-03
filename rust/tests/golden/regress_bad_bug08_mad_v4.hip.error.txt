@@ -1,0 +1,1 @@
+cuda_translator.frontend.ptx_parser.PTXParserError: Vector qualifier is not allowed for instruction 'mad' at L6:5

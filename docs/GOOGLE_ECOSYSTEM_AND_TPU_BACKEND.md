@@ -45,7 +45,7 @@ To compete with custom GPU kernels (e.g., FlashAttention, custom MoE routers, an
 * Translates Pallas and JAX kernel graphs directly into TPU machine micro-ops.
 
 ### C. OpenXLA & Tokamax
-* **OpenXLA**: The open-source compiler standard for heterogeneous AI accelerators (GPUs, TPUs, NPUs).
+* **OpenXLA**: The open-source compiler standard for heterogeneous compute and tensor accelerators (GPUs, TPUs, NPUs).
 * **Tokamax**: Google's open accelerator library providing optimized kernels (FlashAttention, MoE) implemented across both GPUs (via Triton) and TPUs (via Pallas/Mosaic).
 
 ---

@@ -1,0 +1,1 @@
+cuda_translator.frontend.ptx_parser.PTXParserError: Initial value type mismatch for vector .const 'cv' at L4:22

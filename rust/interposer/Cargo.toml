@@ -1,0 +1,16 @@
+[package]
+name = "cuda_translator_interposer"
+version = "0.1.0"
+edition = "2021"
+description = "CUDA Driver API interposer (port of runtime/interceptor.c) backed by the Rust compiler"
+license = "MIT"
+authors = ["Josh"]
+publish = false
+
+[lib]
+name = "cuda_translator_interposer"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cuda_translator = { path = ".." }

@@ -35,11 +35,17 @@ htmlcov/
 # Logs
 *.log
 
-# Local-only files: AI tool configs, interview notes, secrets, editor locks
-CLAUDE.md
-AGENTS.md
-.claude/
-PROF_QA.md
-HANDOFF*.md
+# Rust build output
+target/
+
+# Local and private files
 .env
-*.lck
+.env.*
+*.pem
+*.key
+*.local
+notes/
+/verification/
+/docs/RUST_PORT.md
+/docs/VERIFICATION.md
+/rust/difftest/break_check.py

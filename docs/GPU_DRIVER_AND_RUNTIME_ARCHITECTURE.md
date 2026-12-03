@@ -120,45 +120,55 @@ Understanding the division between NVIDIA's user-space libraries is essential fo
 |     - Provide drop-in replacements for libcuda.so.1 / nvcuda.dll and libcudart.so.           |
 |     - Intercept symbol lookups (dlsym / GetProcAddress) for cuLaunchKernel, cuMemAlloc.       |
 |                                                                                               |
-|  2. PTX TO TARGET-NEUTRAL IR TRANSLATION:                                                     |
-|     - When cuModuleLoadData(void* image) is called with PTX source:                           |
-|       1. Parse PTX into CUDA_Translator Cross-Arch IR.                                        |
-|       2. Execute normalization passes (WarpToWavefront, LDSNormalizer, MatrixAccelerator).    |
-|       3. Lower IR to target bytecode: SPIR-V (Vulkan) or HIP C++ (AMD ROCm).                 |
+|  2. PTX, SASS CUBIN, & CONTAINER TO TARGET-NEUTRAL IR TRANSLATION:                               |
+|     - When cuModuleLoadData(image) is called with PTX, .nv_fatbin (0xBA55ED50), or ELF64:     |
+|       1. Unpack PTX (or lift SM 80/89 SASS .cubin sections via sass_lifter.py) while          |
+|          enforcing 16 MiB container & 32x zlib decompression bomb limits.                     |
+|       2. Inline .func calls (FunctionInlinerPass) & execute normalization/optimizer passes.   |
+|       3. Seed .const global allocations for cuModuleGetGlobal lookup & host updates.          |
+|       4. Lower IR to SPIR-V/GLSL (Vulkan), HIP C++ (AMD ROCm), or Pallas/JAX (Cloud TPU).     |
+|     - Returns CUDA_ERROR_INVALID_IMAGE on corrupt headers, opaque CUBIN blobs, or bombs.      |
 |                                                                                               |
-|  3. ZERO-COPY BUFFER MAPPING:                                                                 |
-|     - cuMemAlloc(ptr, bytes) -> vkAllocateMemory (Vulkan) or hipMalloc (ROCm).               |
-|     - Returns a 64-bit device address handle indistinguishable from a native CUDA pointer.    |
+|  3. TRACKED ALLOCATION, CONTEXT, VMM, & GRAPH VIRTUALIZATION:                                  |
+|     - C interposer tracks allocations (MAX_TRACKED_ALLOCS = 1024), streams                    |
+|       (MAX_TRACKED_STREAMS = 256, STREAM_MAGIC), events (MAX_TRACKED_EVENTS = 256,          |
+|       EVENT_MAGIC), contexts/primary-ctx stack (MAX_TRACKED_CTXS = 64), refcounted VMM      |
+|       physical handles (MAX_VMM_PHYS = 128) & reservations (MAX_VMM_RES = 64), and          |
+|       graphs/execs (MAX_GRAPHS = 64), exported via cuGetProcAddress_v2.                     |
+|     - cuMemAlloc checks SIZE_MAX - 255 alignment wrap; cuMemFree rejects invalid/double frees;|
+|       cuMemcpy* / cuMemsetD32/D16/D8 enforce allocation bounds and VMM PROT_READ/READWRITE  |
+|       permissions across stitched chunks; cuStreamDestroy / cuEventDestroy reject duplicates. |
 |                                                                                               |
-|  4. STREAM EXECUTION:                                                                         |
-|     - cuLaunchKernel(...) -> Enqueue VkCommandBuffer (Vulkan) or hipModuleLaunchKernel.       |
-|     - Pushes kernel parameters into uniform push constants or device-mapped argument buffers. |
+|  4. QMD CACHING, ASYNC STREAMS, GRAPHS, & CUBLAS SHIM:                                        |
+|     - Python CUDADriverRuntime maintains primary context state, context stack, ordered      |
+|       CUstream op queues, cuEventQuery readiness, cuLaunchHostFunc callbacks, stream memops |
+|       (cuStreamWriteValue32 / cuStreamWaitValue32), cuMemAllocAsync/FreeAsync, VMM staging, |
+|       and topological CUDA Graphs / stream capture (cuStreamBeginCapture..cuGraphLaunch).     |
+|     - cuLaunchKernel caches compiled shaders in QMDDescriptor keyed by kernel, backend,       |
+|       block_dim, and TPU grid_dim (recording hits in qmd_cache_hits).                         |
+|     - CuBLASRuntime (cublas_shim.py) forwards cublasSgemm_v2 and mixed-precision/FP8          |
+|       cublasGemmEx dispatches onto CUDADriverRuntime streams and device allocations.          |
 +-----------------------------------------------------------------------------------------------+
 ```
 
-### Execution Flow: From `cuLaunchKernel` to Vulkan Compute Shader
+### Execution Flow: From `cuLaunchKernel` to Target Execution
 
 ```
 Application calls:
 cuLaunchKernel(func, gridX, gridY, gridZ, blockX, blockY, blockZ, sharedMem, stream, args, NULL)
   │
   ▼
-[CUDA_Translator Interceptor: libcuda.so]
+[CUDA_Translator Interceptor / Driver Runtime]
   │
-  ├── 1. Lookup cached compiled pipeline for `func` handle
-  │      └── If miss: Parse PTX AST -> Lower to SPIR-V -> Create VkPipeline
+  ├── 1. Lookup cached QMDDescriptor for `(func, target_backend, block_dim, grid_key)`
+  │      ├── Hit:  Increment `qmd_cache_hits` and reuse compiled target shader
+  │      └── Miss: Generate Vulkan GLSL / HIP C++ / TPU Pallas code & cache QMDDescriptor
   │
-  ├── 2. Map Stream to Vulkan Command Queue
-  │      └── vkBeginCommandBuffer(stream->cmd_buffer)
+  ├── 2. Validate launch geometry (grid_dim > 0, 0 < threads_per_block <= 1024)
   │
-  ├── 3. Bind Push Constants & Descriptor Sets
-  │      └── Pack `args` void** array into Vulkan push constant buffer (up to 128/256 bytes)
+  ├── 3. Bind tracked device buffers / scalar arguments (verified against allocation bounds)
   │
-  ├── 4. Record Dispatch Command
-  │      └── vkCmdDispatch(stream->cmd_buffer, gridX, gridY, gridZ)
-  │
-  └── 5. Submit to Hardware Doorbell Register
-         └── vkQueueSubmit(device->compute_queue, 1, &submit_info, fence)
+  └── 4. Dispatch to target command queue or invoke cooperative HostKernelRunner parity check
 ```
 
 ---
@@ -169,3 +179,4 @@ cuLaunchKernel(func, gridX, gridY, gridZ, blockX, blockY, blockZ, sharedMem, str
 2. **Dynamic JIT Translation**: Treat PTX source as an input byte stream. Parse, optimize, and translate it to target-native SPIR-V or ROCm bytecodes at runtime.
 3. **Preserve Memory Space Semantics**: Accurately map CUDA Global, Shared (LDS), Local (register spill), and Constant memory to target Vulkan or HIP storage classes to maintain memory coherence.
 4. **Hardware Warp Coalescing**: Automatically handle the 32-lane warp vs. 64-lane wavefront divergence across AMD CDNA and Intel Xe architectures through the `WarpToWavefrontPass`.
+5. **Library & Async Stream Parity**: Support deferred `CUstream` / `CUevent` dependency chains alongside ABI-compatible `cuBLAS` GEMM forwarding (`cublas_shim.py`, including FP8 `CUDA_R_8F_E4M3` / `CUDA_R_8F_E5M2` `cublasGemmEx`).

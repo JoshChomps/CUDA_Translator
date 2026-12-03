@@ -1,0 +1,45 @@
+.version 7.8
+.target sm_80
+.func (.reg .u32 %r) f32(.reg .u32 %x) { add.u32 %r, %x, 1; ret; }
+.func (.reg .u32 %r) f31(.reg .u32 %x) { call (%r), f32, (%x); ret; }
+.func (.reg .u32 %r) f30(.reg .u32 %x) { call (%r), f31, (%x); ret; }
+.func (.reg .u32 %r) f29(.reg .u32 %x) { call (%r), f30, (%x); ret; }
+.func (.reg .u32 %r) f28(.reg .u32 %x) { call (%r), f29, (%x); ret; }
+.func (.reg .u32 %r) f27(.reg .u32 %x) { call (%r), f28, (%x); ret; }
+.func (.reg .u32 %r) f26(.reg .u32 %x) { call (%r), f27, (%x); ret; }
+.func (.reg .u32 %r) f25(.reg .u32 %x) { call (%r), f26, (%x); ret; }
+.func (.reg .u32 %r) f24(.reg .u32 %x) { call (%r), f25, (%x); ret; }
+.func (.reg .u32 %r) f23(.reg .u32 %x) { call (%r), f24, (%x); ret; }
+.func (.reg .u32 %r) f22(.reg .u32 %x) { call (%r), f23, (%x); ret; }
+.func (.reg .u32 %r) f21(.reg .u32 %x) { call (%r), f22, (%x); ret; }
+.func (.reg .u32 %r) f20(.reg .u32 %x) { call (%r), f21, (%x); ret; }
+.func (.reg .u32 %r) f19(.reg .u32 %x) { call (%r), f20, (%x); ret; }
+.func (.reg .u32 %r) f18(.reg .u32 %x) { call (%r), f19, (%x); ret; }
+.func (.reg .u32 %r) f17(.reg .u32 %x) { call (%r), f18, (%x); ret; }
+.func (.reg .u32 %r) f16(.reg .u32 %x) { call (%r), f17, (%x); ret; }
+.func (.reg .u32 %r) f15(.reg .u32 %x) { call (%r), f16, (%x); ret; }
+.func (.reg .u32 %r) f14(.reg .u32 %x) { call (%r), f15, (%x); ret; }
+.func (.reg .u32 %r) f13(.reg .u32 %x) { call (%r), f14, (%x); ret; }
+.func (.reg .u32 %r) f12(.reg .u32 %x) { call (%r), f13, (%x); ret; }
+.func (.reg .u32 %r) f11(.reg .u32 %x) { call (%r), f12, (%x); ret; }
+.func (.reg .u32 %r) f10(.reg .u32 %x) { call (%r), f11, (%x); ret; }
+.func (.reg .u32 %r) f9(.reg .u32 %x) { call (%r), f10, (%x); ret; }
+.func (.reg .u32 %r) f8(.reg .u32 %x) { call (%r), f9, (%x); ret; }
+.func (.reg .u32 %r) f7(.reg .u32 %x) { call (%r), f8, (%x); ret; }
+.func (.reg .u32 %r) f6(.reg .u32 %x) { call (%r), f7, (%x); ret; }
+.func (.reg .u32 %r) f5(.reg .u32 %x) { call (%r), f6, (%x); ret; }
+.func (.reg .u32 %r) f4(.reg .u32 %x) { call (%r), f5, (%x); ret; }
+.func (.reg .u32 %r) f3(.reg .u32 %x) { call (%r), f4, (%x); ret; }
+.func (.reg .u32 %r) f2(.reg .u32 %x) { call (%r), f3, (%x); ret; }
+.func (.reg .u32 %r) f1(.reg .u32 %x) { call (%r), f2, (%x); ret; }
+.func (.reg .u32 %r) f0(.reg .u32 %x) { call (%r), f1, (%x); ret; }
+.visible .entry chain17(.param .u64 out_ptr)
+{
+    .reg .u32 %a;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %a, 0;
+    call (%a), f16, (%a);
+    st.global.u32 [%rd0], %a;
+    ret;
+}

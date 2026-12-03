@@ -1,19 +1,32 @@
 """Universal Vulkan Compute Shader (GLSL/SPIR-V) Code Generator."""
 
 from __future__ import annotations
-from typing import List
+import struct
+import math
+from typing import List, Dict, Any, Optional
 from cuda_translator.ir.module import Module, Kernel
 from cuda_translator.ir.instructions import (
     Instruction, AllocaInst, LoadInst, StoreInst, BinaryOpInst, UnaryOpInst,
-    FusedMultiplyAddInst, CompareInst, ConvertInst, BranchInst, BarrierInst,
-    SubgroupShuffleInst, SubgroupBallotInst, CooperativeMatrixLoadInst,
+    FusedMultiplyAddInst, VectorFmaInst, Lop3Inst, CompareInst, ConvertInst, SelectInst, AtomicOpInst,
+    BranchInst, BarrierInst,
+    SubgroupShuffleInst, SubgroupBallotInst, SubgroupReduceInst,
+    Dp4aInst, PrmtInst, BfeInst, BfiInst,
+    AsyncCopyInst, AsyncWaitInst,
+    CooperativeMatrixLoadInst,
     CooperativeMatrixStoreInst, CooperativeMatrixMulAddInst, ReturnInst
 )
-from cuda_translator.ir.types import AddressSpace, F16, F32, F64, S32, U32, U64, B32, PRED
+from cuda_translator.ir.types import AddressSpace, CooperativeMatrixType, F16, F32, F64, S32, U32, U64, B32, PRED
 
 
 class VulkanBackend:
     """Emits universal Vulkan Compute Shaders (GLSL/SPIR-V compatible) from Neutral IR."""
+
+    SPECIAL_REGS = {
+        "%tid.x": "tid_x", "%tid.y": "tid_y", "%tid.z": "tid_z",
+        "%ctaid.x": "ctaid_x", "%ctaid.y": "ctaid_y", "%ctaid.z": "ctaid_z",
+        "%ntid.x": "ntid_x", "%ntid.y": "ntid_y", "%ntid.z": "ntid_z",
+        "%nctaid.x": "nctaid_x", "%nctaid.y": "nctaid_y", "%nctaid.z": "nctaid_z",
+    }
 
     def __init__(self, local_size_x: int = 32, local_size_y: int = 1, local_size_z: int = 1) -> None:
         self.local_size_x = local_size_x
@@ -28,8 +41,11 @@ class VulkanBackend:
             "#extension GL_KHR_shader_subgroup_basic : enable",
             "#extension GL_KHR_shader_subgroup_shuffle : enable",
             "#extension GL_KHR_shader_subgroup_ballot : enable",
+            "#extension GL_KHR_shader_subgroup_arithmetic : enable",
+            "#extension GL_KHR_shader_subgroup_vote : enable",
             "#extension GL_KHR_cooperative_matrix : enable",
             "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable",
+            "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable",
             "",
             f"layout(local_size_x = {self.local_size_x}, local_size_y = {self.local_size_y}, local_size_z = {self.local_size_z}) in;",
             ""
@@ -43,11 +59,12 @@ class VulkanBackend:
     def _emit_kernel(self, kernel: Kernel) -> List[str]:
         lines: List[str] = []
 
-        # Emit storage buffer bindings for pointer parameters
+        # Map pointer parameters to buffer declarations with proper element type
         binding = 0
         for param in kernel.params:
             if param.is_pointer:
-                glsl_type = self._map_type(param.data_type)
+                elem_type = param.pointee_type if param.pointee_type else param.data_type
+                glsl_type = self._map_type(elem_type)
                 lines.append(f"layout(std430, set = 0, binding = {binding}) buffer Buffer_{param.name} {{")
                 lines.append(f"    {glsl_type} data_{param.name}[];")
                 lines.append("};")
@@ -62,65 +79,231 @@ class VulkanBackend:
             lines.append("};")
             binding += 1
 
+        # Emit module-scope global storage allocations (.global)
+        for alloc in getattr(kernel, "global_allocs", []):
+            elem_type = self._map_type(alloc.element_type)
+            lines.append(f"layout(std430, set = 0, binding = {binding}) buffer Global_{alloc.name} {{")
+            lines.append(f"    {elem_type} {alloc.name}[];")
+            lines.append("};")
+            binding += 1
+
+        # Emit constant memory uniform blocks (.const)
+        for alloc in getattr(kernel, "const_allocs", []):
+            elem_type = self._map_type(alloc.element_type)
+            lines.append(f"layout(std140, set = 0, binding = {binding}) uniform Const_{alloc.name} {{")
+            lines.append(f"    {elem_type} {alloc.name}[{alloc.count}];")
+            lines.append("};")
+            binding += 1
+
         # Emit shared memory allocations (workgroup storage)
         for alloc in kernel.shared_allocs:
             elem_type = self._map_type(alloc.element_type)
-            lines.append(f"shared {elem_type} {alloc.name}[{alloc.count}];")
+            if getattr(alloc, "is_dynamic", False) or alloc.count == 0:
+                lines.append(f"shared {elem_type} {alloc.name}[1024]; // dynamic shared memory")
+            else:
+                lines.append(f"shared {elem_type} {alloc.name}[{alloc.count}];")
 
         lines.append("")
-        lines.append(f"void main() {{")
+        lines.append("void main() {")
         lines.append("    // Hardware thread indexing mapping")
         lines.append("    uint tid_x = gl_LocalInvocationID.x;")
+        lines.append("    uint tid_y = gl_LocalInvocationID.y;")
+        lines.append("    uint tid_z = gl_LocalInvocationID.z;")
         lines.append("    uint ctaid_x = gl_WorkGroupID.x;")
+        lines.append("    uint ctaid_y = gl_WorkGroupID.y;")
+        lines.append("    uint ctaid_z = gl_WorkGroupID.z;")
         lines.append("    uint ntid_x = gl_WorkGroupSize.x;")
-        lines.append("    uint global_idx = ctaid_x * ntid_x + tid_x;")
+        lines.append("    uint ntid_y = gl_WorkGroupSize.y;")
+        lines.append("    uint ntid_z = gl_WorkGroupSize.z;")
+        lines.append("    uint nctaid_x = gl_NumWorkGroups.x;")
+        lines.append("    uint nctaid_y = gl_NumWorkGroups.y;")
+        lines.append("    uint nctaid_z = gl_NumWorkGroups.z;")
+        lines.append("    uint global_idx = (ctaid_z * nctaid_y * nctaid_x + ctaid_y * nctaid_x + ctaid_x) * (ntid_x * ntid_y * ntid_z) + (tid_z * ntid_y * ntid_x + tid_y * ntid_x + tid_x);")
         lines.append("")
 
-        # Declare registers
+        # Map shared memory allocation sizes and pointer registers to parameter names
+        shared_counts: Dict[str, int] = {alloc.name: alloc.count for alloc in kernel.shared_allocs}
+        ptr_reg_to_param: Dict[str, str] = {}
+        for block in kernel.blocks:
+            for inst in block.instructions:
+                if isinstance(inst, LoadInst) and inst.space == AddressSpace.PARAM:
+                    for p in kernel.params:
+                        if p.is_pointer and (p.name == inst.ptr or p.name in inst.ptr):
+                            ptr_reg_to_param[self._clean_reg_name(inst.dest)] = p.name
+                elif isinstance(inst, ConvertInst):
+                    src_clean = self._clean_reg_name(inst.src)
+                    if src_clean in ptr_reg_to_param:
+                        ptr_reg_to_param[self._clean_reg_name(inst.dest)] = ptr_reg_to_param[src_clean]
+                elif isinstance(inst, BinaryOpInst) and inst.op in ("add", "sub"):
+                    s1_clean = self._clean_reg_name(inst.src1)
+                    s2_clean = self._clean_reg_name(inst.src2)
+                    if s1_clean in ptr_reg_to_param:
+                        ptr_reg_to_param[self._clean_reg_name(inst.dest)] = ptr_reg_to_param[s1_clean]
+                    elif s2_clean in ptr_reg_to_param:
+                        ptr_reg_to_param[self._clean_reg_name(inst.dest)] = ptr_reg_to_param[s2_clean]
+
+        # Emit thread-private stack allocations (.local)
+        for alloc in getattr(kernel, "local_allocs", []):
+            elem_type = self._map_type(alloc.element_type)
+            lines.append(f"    {elem_type} {alloc.name}[{alloc.count}];")
+
+        # Declare registers with exact types
         for reg_name, reg_type in kernel.registers.items():
             clean_reg = self._clean_reg_name(reg_name)
-            glsl_type = self._map_type(reg_type)
-            lines.append(f"    {glsl_type} {clean_reg};")
+            if isinstance(reg_type, CooperativeMatrixType):
+                use_map = {
+                    "matrix_a": "gl_MatrixUseA",
+                    "matrix_b": "gl_MatrixUseB",
+                    "accumulator": "gl_MatrixUseAccumulator"
+                }
+                elem_type_str = self._map_type(reg_type.element_type)
+                use_str = use_map.get(reg_type.use, "gl_MatrixUseAccumulator")
+                lines.append(f"    coopmat<{elem_type_str}, gl_ScopeSubgroup, {reg_type.rows}, {reg_type.cols}, {use_str}> {clean_reg};")
+            else:
+                glsl_type = self._map_type(reg_type)
+                lines.append(f"    {glsl_type} {clean_reg};")
 
         lines.append("")
 
-        # Emit blocks
-        for block in kernel.blocks:
-            lines.append(f"    // BasicBlock: {block.label}")
-            for inst in block.instructions:
-                code = self._emit_instruction(inst, kernel)
-                if code:
-                    lines.append(f"    {code}")
+        if self._has_internal_branches(kernel):
+            block_idx_map = {b.label: i for i, b in enumerate(kernel.blocks)}
+            lines.append("    int _pc = 0;")
+            lines.append("    int _step = 0;")
+            lines.append("    while (_pc != -1 && _step < 10000) {")
+            lines.append("        _step += 1;")
+            lines.append("        switch (_pc) {")
+            for idx, block in enumerate(kernel.blocks):
+                next_idx = idx + 1 if idx + 1 < len(kernel.blocks) else -1
+                lines.append(f"            case {idx}: {{ // BasicBlock: {block.label}")
+                for inst in block.instructions:
+                    code = self._emit_instruction(inst, kernel, ptr_reg_to_param, shared_counts, block_idx_map)
+                    if code:
+                        lines.append(f"                {code}")
+                lines.append(f"                _pc = {next_idx};")
+                lines.append("                break;")
+                lines.append("            }")
+            lines.append("            default:")
+            lines.append("                _pc = -1;")
+            lines.append("                break;")
+            lines.append("        }")
+            lines.append("    }")
+        else:
+            # Emit blocks sequentially (single-block or exit-only fast path)
+            for block in kernel.blocks:
+                lines.append(f"    // BasicBlock: {block.label}")
+                for inst in block.instructions:
+                    code = self._emit_instruction(inst, kernel, ptr_reg_to_param, shared_counts)
+                    if code:
+                        lines.append(f"    {code}")
 
         lines.append("}")
         return lines
 
-    def _emit_instruction(self, inst: Instruction, kernel: Kernel) -> str:
+    def _has_internal_branches(self, kernel: Kernel) -> bool:
+        block_map = {b.label: b for b in kernel.blocks}
+        for block in kernel.blocks:
+            for inst in block.instructions:
+                if isinstance(inst, BranchInst) and inst.target in block_map:
+                    t_lower = inst.target.lower()
+                    target_block = block_map[inst.target]
+                    is_trivial_exit = (
+                        ("exit" in t_lower or "end" in t_lower)
+                        and all(isinstance(i, ReturnInst) for i in target_block.instructions)
+                    )
+                    if not is_trivial_exit:
+                        return True
+        return False
+
+    def _emit_instruction(self, inst: Instruction, kernel: Kernel, ptr_reg_to_param: Dict[str, str], shared_counts: Dict[str, int] = None, block_idx_map: Optional[Dict[str, int]] = None) -> str:
+        shared_counts = shared_counts or {}
         guard = ""
         if inst.predicate:
-            p_name = self._clean_reg_name(inst.predicate)
+            p_name = self._resolve_operand(inst.predicate)
             guard = f"if (!{p_name}) " if inst.pred_negated else f"if ({p_name}) "
 
         if isinstance(inst, LoadInst):
-            dest = self._clean_reg_name(inst.dest)
-            if inst.space == AddressSpace.PARAM:
-                return f"{guard}{dest} = {self._clean_reg_name(inst.ptr)};"
-            elif inst.space == AddressSpace.SHARED:
-                return f"{guard}{dest} = {self._clean_reg_name(inst.ptr)}[tid_x];"
+            dest_raw = inst.dest.strip()
+            clean_ptr = self._clean_reg_name(inst.ptr)
+            param_name = ptr_reg_to_param.get(clean_ptr, clean_ptr)
+            elem_bytes = max(1, getattr(inst.data_type, "bitwidth", 32) // 8)
+            offset_idx = inst.offset // elem_bytes
+            idx_str = f"global_idx + {offset_idx}" if offset_idx != 0 else "global_idx"
+            shared_idx = "0" if shared_counts.get(clean_ptr, 0) == 1 else (
+                f"tid_x + {offset_idx}" if offset_idx != 0 else "tid_x"
+            )
+
+            if dest_raw.startswith("{") and dest_raw.endswith("}"):
+                regs = [self._clean_reg_name(r) for r in dest_raw[1:-1].split(",") if r.strip()]
+                components = ["x", "y", "z", "w"]
+                assigns = []
+                for i, r in enumerate(regs):
+                    comp = components[i] if i < len(components) else "x"
+                    if inst.space == AddressSpace.GLOBAL:
+                        assigns.append(f"{r} = data_{param_name}[{idx_str}].{comp};")
+                    elif inst.space == AddressSpace.SHARED:
+                        vec_idx = f"(tid_x * {len(regs)} + {i}) + {offset_idx}" if offset_idx != 0 else f"tid_x * {len(regs)} + {i}"
+                        assigns.append(f"{r} = {clean_ptr}[{vec_idx}];")
+                return f"{guard}" + " ".join(assigns)
             else:
-                return f"{guard}{dest} = data_{self._clean_reg_name(inst.ptr)}[global_idx];"
+                dest = self._resolve_operand(inst.dest)
+                global_syms = {a.name for a in getattr(kernel, "global_allocs", [])}
+                if inst.space == AddressSpace.PARAM:
+                    return f"{guard}{dest} = {self._clean_reg_name(inst.ptr)};"
+                elif inst.space == AddressSpace.SHARED:
+                    return f"{guard}{dest} = {clean_ptr}[{shared_idx}];"
+                elif inst.space in (AddressSpace.LOCAL, AddressSpace.CONSTANT):
+                    return f"{guard}{dest} = {clean_ptr}[{offset_idx}];"
+                elif clean_ptr in global_syms:
+                    return f"{guard}{dest} = {clean_ptr}[{offset_idx}];"
+                else:
+                    return f"{guard}{dest} = data_{param_name}[{idx_str}];"
 
         elif isinstance(inst, StoreInst):
-            src = self._clean_reg_name(inst.src)
-            if inst.space == AddressSpace.SHARED:
-                return f"{guard}{self._clean_reg_name(inst.ptr)}[tid_x] = {src};"
+            src_raw = inst.src.strip()
+            clean_ptr = self._clean_reg_name(inst.ptr)
+            param_name = ptr_reg_to_param.get(clean_ptr, clean_ptr)
+            elem_bytes = max(1, getattr(inst.data_type, "bitwidth", 32) // 8)
+            offset_idx = inst.offset // elem_bytes
+            idx_str = f"global_idx + {offset_idx}" if offset_idx != 0 else "global_idx"
+            shared_idx = "0" if shared_counts.get(clean_ptr, 0) == 1 else (
+                f"tid_x + {offset_idx}" if offset_idx != 0 else "tid_x"
+            )
+
+            if src_raw.startswith("{") and src_raw.endswith("}"):
+                regs = [self._clean_reg_name(r) for r in src_raw[1:-1].split(",") if r.strip()]
+                glsl_vec = self._map_type(inst.data_type)
+                val_expr = f"{glsl_vec}({', '.join(regs)})"
+                if inst.space == AddressSpace.GLOBAL:
+                    return f"{guard}data_{param_name}[{idx_str}] = {val_expr};"
+                elif inst.space == AddressSpace.SHARED:
+                    assigns = []
+                    for i, r in enumerate(regs):
+                        vec_idx = f"(tid_x * {len(regs)} + {i}) + {offset_idx}" if offset_idx != 0 else f"tid_x * {len(regs)} + {i}"
+                        assigns.append(f"{clean_ptr}[{vec_idx}] = {r};")
+                    return f"{guard}" + " ".join(assigns)
             else:
-                return f"{guard}data_{self._clean_reg_name(inst.ptr)}[global_idx] = {src};"
+                src = self._resolve_operand(inst.src)
+                global_syms = {a.name for a in getattr(kernel, "global_allocs", [])}
+                if inst.space == AddressSpace.SHARED:
+                    return f"{guard}{clean_ptr}[{shared_idx}] = {src};"
+                elif inst.space == AddressSpace.LOCAL:
+                    return f"{guard}{clean_ptr}[{offset_idx}] = {src};"
+                elif clean_ptr in global_syms:
+                    return f"{guard}{clean_ptr}[{offset_idx}] = {src};"
+                else:
+                    return f"{guard}data_{param_name}[{idx_str}] = {src};"
 
         elif isinstance(inst, BinaryOpInst):
-            dest = self._clean_reg_name(inst.dest)
-            s1 = self._clean_reg_name(inst.src1)
-            s2 = self._clean_reg_name(inst.src2)
+            dest = self._resolve_operand(inst.dest)
+            s1 = self._resolve_operand(inst.src1)
+            s2 = self._resolve_operand(inst.src2)
+            if inst.op == "mul" and getattr(inst, "is_wide", False):
+                wide_t = "int64_t" if getattr(inst.data_type, "is_signed", False) else "uint64_t"
+                return f"{guard}{dest} = ({wide_t}({s1}) * {wide_t}({s2}));"
+            if inst.op == "min":
+                return f"{guard}{dest} = min({s1}, {s2});"
+            elif inst.op == "max":
+                return f"{guard}{dest} = max({s1}, {s2});"
             op_map = {
                 "add": "+", "sub": "-", "mul": "*", "div": "/", "rem": "%",
                 "and": "&", "or": "|", "xor": "^", "shl": "<<", "shr": ">>"
@@ -129,53 +312,162 @@ class VulkanBackend:
             return f"{guard}{dest} = {s1} {sym} {s2};"
 
         elif isinstance(inst, UnaryOpInst):
-            dest = self._clean_reg_name(inst.dest)
-            s = self._clean_reg_name(inst.src)
+            dest = self._resolve_operand(inst.dest)
+            s = self._resolve_operand(inst.src)
             if inst.op == "neg":
                 return f"{guard}{dest} = -{s};"
             elif inst.op == "not":
                 return f"{guard}{dest} = ~{s};"
+            elif inst.op == "abs":
+                return f"{guard}{dest} = abs({s});"
             elif inst.op == "sqrt":
                 return f"{guard}{dest} = sqrt({s});"
             elif inst.op == "rsqrt":
                 return f"{guard}{dest} = inversesqrt({s});"
+            elif inst.op == "rcp":
+                return f"{guard}{dest} = (1.0 / {s});"
+            elif inst.op == "sin":
+                return f"{guard}{dest} = sin({s});"
+            elif inst.op == "cos":
+                return f"{guard}{dest} = cos({s});"
+            elif inst.op == "ex2":
+                return f"{guard}{dest} = exp2({s});"
+            elif inst.op == "lg2":
+                return f"{guard}{dest} = log2({s});"
+            elif inst.op == "popc":
+                return f"{guard}{dest} = bitCount({s});"
+            elif inst.op == "clz":
+                return f"{guard}{dest} = (findMSB(uint({s})) == -1) ? 32u : uint(31 - findMSB(uint({s})));"
+            elif inst.op == "brev":
+                return f"{guard}{dest} = bitfieldReverse({s});"
             return f"{guard}{dest} = {s};"
 
+        elif isinstance(inst, Dp4aInst):
+            dest = self._resolve_operand(inst.dest)
+            sa = self._resolve_operand(inst.src_a)
+            sb = self._resolve_operand(inst.src_b)
+            sc = self._resolve_operand(inst.src_c)
+            ca = "int" if getattr(inst.a_type, "is_signed", True) else "uint"
+            cb = "int" if getattr(inst.b_type, "is_signed", True) else "uint"
+            terms = [
+                f"int(bitfieldExtract({ca}({sa}), {k * 8}, 8)) * int(bitfieldExtract({cb}({sb}), {k * 8}, 8))"
+                for k in range(4)
+            ]
+            return f"{guard}{dest} = int({sc}) + ({' + '.join(terms)});"
+
+        elif isinstance(inst, PrmtInst):
+            dest = self._resolve_operand(inst.dest)
+            sa = self._resolve_operand(inst.src_a)
+            sb = self._resolve_operand(inst.src_b)
+            sel = self._resolve_operand(inst.selector)
+            return f"{guard}{dest} = ((({sa}) & 0xFFFFu) | ((({sb}) & 0xFFFFu) << 16)) /* prmt.{inst.mode} sel={sel} */;"
+
+        elif isinstance(inst, BfeInst):
+            dest = self._resolve_operand(inst.dest)
+            src = self._resolve_operand(inst.src)
+            pos = self._resolve_operand(inst.bit_pos)
+            length = self._resolve_operand(inst.bit_len)
+            cast_fn = "int" if getattr(inst.data_type, "is_signed", False) else "uint"
+            return f"{guard}{dest} = bitfieldExtract({cast_fn}({src}), int({pos}), int({length}));"
+
+        elif isinstance(inst, BfiInst):
+            dest = self._resolve_operand(inst.dest)
+            ins = self._resolve_operand(inst.src_insert)
+            base = self._resolve_operand(inst.src_base)
+            pos = self._resolve_operand(inst.bit_pos)
+            length = self._resolve_operand(inst.bit_len)
+            return f"{guard}{dest} = bitfieldInsert({base}, {ins}, int({pos}), int({length}));"
+
+        elif isinstance(inst, SelectInst):
+            dest = self._resolve_operand(inst.dest)
+            s1 = self._resolve_operand(inst.src1)
+            s2 = self._resolve_operand(inst.src2)
+            c = self._resolve_operand(inst.cond)
+            return f"{guard}{dest} = ({c}) ? ({s1}) : ({s2});"
+
+        elif isinstance(inst, AtomicOpInst):
+            dest = self._resolve_operand(inst.dest)
+            clean_ptr = self._clean_reg_name(inst.ptr)
+            param_name = ptr_reg_to_param.get(clean_ptr, clean_ptr)
+            shared_idx = "0" if shared_counts.get(clean_ptr, 0) == 1 else "tid_x"
+            target_mem = f"data_{param_name}[global_idx]" if inst.space == AddressSpace.GLOBAL else f"{clean_ptr}[{shared_idx}]"
+            src = self._resolve_operand(inst.src)
+            if inst.op == "add":
+                return f"{guard}{dest} = atomicAdd({target_mem}, {src});"
+            elif inst.op == "min":
+                return f"{guard}{dest} = atomicMin({target_mem}, {src});"
+            elif inst.op == "max":
+                return f"{guard}{dest} = atomicMax({target_mem}, {src});"
+            elif inst.op == "and":
+                return f"{guard}{dest} = atomicAnd({target_mem}, {src});"
+            elif inst.op == "or":
+                return f"{guard}{dest} = atomicOr({target_mem}, {src});"
+            elif inst.op == "xor":
+                return f"{guard}{dest} = atomicXor({target_mem}, {src});"
+            elif inst.op == "exch":
+                return f"{guard}{dest} = atomicExchange({target_mem}, {src});"
+            elif inst.op == "cas":
+                cmp_val = self._resolve_operand(inst.src_compare)
+                return f"{guard}{dest} = atomicCompSwap({target_mem}, {cmp_val}, {src});"
+            return f"{guard}{dest} = atomicAdd({target_mem}, {src});"
+
         elif isinstance(inst, FusedMultiplyAddInst):
-            dest = self._clean_reg_name(inst.dest)
-            sa = self._clean_reg_name(inst.src_a)
-            sb = self._clean_reg_name(inst.src_b)
-            sc = self._clean_reg_name(inst.src_c)
+            dest = self._resolve_operand(inst.dest)
+            sa = self._resolve_operand(inst.src_a)
+            sb = self._resolve_operand(inst.src_b)
+            sc = self._resolve_operand(inst.src_c)
             return f"{guard}{dest} = fma({sa}, {sb}, {sc});"
 
+        elif isinstance(inst, VectorFmaInst):
+            dest = self._resolve_operand(inst.dest)
+            sa = self._resolve_operand(inst.src_a)
+            sb = self._resolve_operand(inst.src_b)
+            sc = self._resolve_operand(inst.src_c)
+            return f"{guard}{dest} = fma({sa}, {sb}, {sc});"
+
+        elif isinstance(inst, Lop3Inst):
+            dest = self._resolve_operand(inst.dest)
+            s1 = self._resolve_operand(inst.src1)
+            s2 = self._resolve_operand(inst.src2)
+            s3 = self._resolve_operand(inst.src3)
+            expr = self._emit_lop3_expr(s1, s2, s3, inst.lut)
+            return f"{guard}{dest} = {expr};"
+
         elif isinstance(inst, CompareInst):
-            dest = self._clean_reg_name(inst.dest)
-            s1 = self._clean_reg_name(inst.src1)
-            s2 = self._clean_reg_name(inst.src2)
+            dest = self._resolve_operand(inst.dest)
+            s1 = self._resolve_operand(inst.src1)
+            s2 = self._resolve_operand(inst.src2)
             cond_map = {
-                "eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="
+                "eq": "==", "equ": "==", "ne": "!=", "neu": "!=",
+                "lt": "<", "ltu": "<", "lo": "<", "le": "<=", "leu": "<=", "ls": "<=",
+                "gt": ">", "gtu": ">", "hi": ">", "ge": ">=", "geu": ">=", "hs": ">="
             }
             sym = cond_map.get(inst.cond, "==")
             return f"{guard}{dest} = ({s1} {sym} {s2});"
 
         elif isinstance(inst, ConvertInst):
-            dest = self._clean_reg_name(inst.dest)
-            src = self._clean_reg_name(inst.src)
-            # Handle special registers
-            if "%tid.x" in src:
-                src = "tid_x"
-            elif "%ctaid.x" in src:
-                src = "ctaid_x"
-            elif "%ntid.x" in src:
-                src = "ntid_x"
+            dest = self._resolve_operand(inst.dest)
+            src = self._resolve_operand(inst.src)
             return f"{guard}{dest} = {src};"
+
+        elif isinstance(inst, BranchInst):
+            if block_idx_map is not None:
+                target_idx = block_idx_map.get(inst.target, -1)
+                if inst.predicate:
+                    return f"{guard}{{ _pc = {target_idx}; break; }}"
+                return f"_pc = {target_idx}; break;"
+            # Target check: if exit block or return
+            target_clean = self._clean_reg_name(inst.target)
+            if "exit" in target_clean.lower() or "end" in target_clean.lower():
+                return f"{guard}return;"
+            return f"{guard}/* branch {target_clean} */;"
 
         elif isinstance(inst, BarrierInst):
             return f"{guard}barrier(); memoryBarrierShared();"
 
         elif isinstance(inst, SubgroupShuffleInst):
-            dest = self._clean_reg_name(inst.dest)
-            src = self._clean_reg_name(inst.src)
+            dest = self._resolve_operand(inst.dest)
+            src = self._resolve_operand(inst.src)
             delta = inst.delta_or_lane
             if inst.mode == "bfly":
                 return f"{guard}{dest} = subgroupShuffleXor({src}, uint({delta}));"
@@ -186,42 +478,147 @@ class VulkanBackend:
             return f"{guard}{dest} = subgroupShuffle({src}, uint({delta}));"
 
         elif isinstance(inst, SubgroupBallotInst):
-            dest = self._clean_reg_name(inst.dest)
-            p = self._clean_reg_name(inst.pred)
+            dest = self._resolve_operand(inst.dest)
+            p = self._resolve_operand(inst.pred)
+            mode = getattr(inst, "mode", "ballot")
+            if mode == "all":
+                return f"{guard}{dest} = subgroupAll({p});"
+            elif mode == "any":
+                return f"{guard}{dest} = subgroupAny({p});"
+            elif mode == "uni":
+                return f"{guard}{dest} = subgroupAllEqual({p});"
+            if inst.width == 64:
+                return f"{guard}{dest} = (uint64_t(subgroupBallot({p}).y) << 32) | uint64_t(subgroupBallot({p}).x);"
             return f"{guard}{dest} = subgroupBallot({p}).x;"
 
+        elif isinstance(inst, SubgroupReduceInst):
+            dest = self._resolve_operand(inst.dest)
+            src = self._resolve_operand(inst.src)
+            op_map = {
+                "add": "subgroupAdd", "min": "subgroupMin", "max": "subgroupMax",
+                "and": "subgroupAnd", "or": "subgroupOr", "xor": "subgroupXor",
+            }
+            fn = op_map.get(inst.op, "subgroupAdd")
+            return f"{guard}{dest} = {fn}({src});"
+
+        elif isinstance(inst, AsyncCopyInst):
+            dst = self._clean_reg_name(inst.dst_shared)
+            clean_src = self._clean_reg_name(inst.src_global)
+            param_name = ptr_reg_to_param.get(clean_src, clean_src)
+            return f"{guard}{dst}[tid_x] = data_{param_name}[global_idx]; /* cp.async {inst.bytes_count}B */"
+
+        elif isinstance(inst, AsyncWaitInst):
+            if inst.kind in {"wait_group", "wait_all", "mbarrier_test_wait"}:
+                return f"{guard}barrier(); memoryBarrierShared(); /* {inst.kind} */"
+            return f"{guard}/* {inst.kind} */;"
+
         elif isinstance(inst, CooperativeMatrixLoadInst):
-            dest = self._clean_reg_name(inst.dest_frag)
-            return f"{guard}coopMatLoad({dest}, data_{self._clean_reg_name(inst.ptr)}, 0, {inst.stride}, gl_CooperativeMatrixLayoutRowMajor);"
+            dest = self._resolve_operand(inst.dest_frag)
+            clean_ptr = self._clean_reg_name(inst.ptr)
+            param_name = ptr_reg_to_param.get(clean_ptr, clean_ptr)
+            layout_str = "gl_CooperativeMatrixLayoutColMajor" if inst.layout == "col_major" else "gl_CooperativeMatrixLayoutRowMajor"
+            return f"{guard}coopMatLoad({dest}, data_{param_name}, 0, {inst.stride}, {layout_str});"
 
         elif isinstance(inst, CooperativeMatrixMulAddInst):
-            dest = self._clean_reg_name(inst.dest_frag)
-            fa = self._clean_reg_name(inst.frag_a)
-            fb = self._clean_reg_name(inst.frag_b)
-            fc = self._clean_reg_name(inst.frag_c)
+            dest = self._resolve_operand(inst.dest_frag)
+            fa = self._resolve_operand(inst.frag_a)
+            fb = self._resolve_operand(inst.frag_b)
+            fc = self._resolve_operand(inst.frag_c)
             return f"{guard}{dest} = coopMatMulAdd({fa}, {fb}, {fc});"
 
         elif isinstance(inst, CooperativeMatrixStoreInst):
-            src = self._clean_reg_name(inst.src_frag)
-            return f"{guard}coopMatStore({src}, data_{self._clean_reg_name(inst.ptr)}, 0, {inst.stride}, gl_CooperativeMatrixLayoutRowMajor);"
+            src = self._resolve_operand(inst.src_frag)
+            clean_ptr = self._clean_reg_name(inst.ptr)
+            param_name = ptr_reg_to_param.get(clean_ptr, clean_ptr)
+            layout_str = "gl_CooperativeMatrixLayoutColMajor" if inst.layout == "col_major" else "gl_CooperativeMatrixLayoutRowMajor"
+            return f"{guard}coopMatStore({src}, data_{param_name}, 0, {inst.stride}, {layout_str});"
 
         elif isinstance(inst, ReturnInst):
+            if block_idx_map is not None:
+                if inst.predicate:
+                    return f"{guard}{{ _pc = -1; break; }}"
+                return "_pc = -1; break;"
             return f"{guard}return;"
 
         return ""
 
+    def _resolve_operand(self, op: str) -> str:
+        """Resolve coordinate registers, identifiers, and literals."""
+        if op in self.SPECIAL_REGS:
+            return self.SPECIAL_REGS[op]
+        # PTX Hex Float Literals (0fXXXXXXXX or 0dXXXXXXXXXXXXXXXX)
+        if (op.startswith("0f") or op.startswith("0F")) and len(op) == 10:
+            try:
+                val = struct.unpack(">f", bytes.fromhex(op[2:]))[0]
+                if math.isnan(val):
+                    return f"uintBitsToFloat(0x{op[2:]}u)"
+                elif math.isinf(val):
+                    return f"({'1.0/0.0' if val > 0 else '-1.0/0.0'})"
+                else:
+                    s = f"{val}"
+                    if "." not in s and "e" not in s:
+                        s += ".0"
+                    return s
+            except Exception:
+                pass
+        if (op.startswith("0d") or op.startswith("0D")) and len(op) == 18:
+            try:
+                val = struct.unpack(">d", bytes.fromhex(op[2:]))[0]
+                if math.isnan(val):
+                    return "0.0"
+                elif math.isinf(val):
+                    return f"({'1.0/0.0' if val > 0 else '-1.0/0.0'})"
+                else:
+                    s = f"{val}"
+                    if "." not in s and "e" not in s:
+                        s += ".0"
+                    return s
+            except Exception:
+                pass
+        return self._clean_reg_name(op)
+
     def _clean_reg_name(self, name: str) -> str:
         """Strip %, brackets, and special symbols to make valid GLSL identifier."""
+        if name in self.SPECIAL_REGS:
+            return self.SPECIAL_REGS[name]
         return name.replace("%", "r_").replace(".", "_").replace("$", "_").replace("[", "").replace("]", "").strip()
+
+    def _emit_lop3_expr(self, a: str, b: str, c: str, lut: int) -> str:
+        """Synthesize GLSL bitwise logic from 8-bit truth table LUT."""
+        if lut == 0xEA:
+            return f"(({a} & {b}) | {c})"
+        if lut == 0xAE:
+            return f"(((~{a}) & ({b} | {c})) | ({a} & {c}))"
+        if lut == 0x3C:
+            return f"({a} ^ {b})"
+        if lut == 0x00:
+            return "0u"
+        if lut == 0xFF:
+            return "(~0u)"
+        terms = []
+        for i in range(8):
+            if (lut >> i) & 1:
+                ta = a if (i & 4) else f"(~{a})"
+                tb = b if (i & 2) else f"(~{b})"
+                tc = c if (i & 1) else f"(~{c})"
+                terms.append(f"({ta} & {tb} & {tc})")
+        return " | ".join(terms) if terms else "0u"
 
     def _map_type(self, t: Any) -> str:
         """Map IR type to GLSL type name."""
         name = str(t).lower()
         mapping = {
             "f16": "float16_t", "f32": "float", "f64": "double",
+            "e4m3": "uint8_t", "e5m2": "uint8_t",
             "s8": "int8_t", "s16": "int16_t", "s32": "int", "s64": "int64_t",
             "u8": "uint8_t", "u16": "uint16_t", "u32": "uint", "u64": "uint64_t",
             "b8": "uint8_t", "b16": "uint16_t", "b32": "uint", "b64": "uint64_t",
-            "pred": "bool"
+            "pred": "bool",
+            "bf16x2": "f16vec2", "f16x2": "f16vec2",
+            "e4m3x2": "uint16_t", "e5m2x2": "uint16_t",
+            "f32x2": "vec2", "f32x4": "vec4",
+            "u32x2": "uvec2", "u32x4": "uvec4",
+            "b32x2": "uvec2", "b32x4": "uvec4",
+            "s32x2": "ivec2", "s32x4": "ivec4"
         }
         return mapping.get(name, "uint")

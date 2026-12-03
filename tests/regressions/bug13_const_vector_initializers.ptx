@@ -1,0 +1,14 @@
+.version 7.8
+.target sm_80
+.address_size 64
+.const .v2 .f32 cv[2] = {{1.5, 2.5}, {3.5, 4.5}};
+.const .v4 .u32 cu = {1, 2, 3, 4};
+.visible .entry k(.param .u64 out_ptr)
+{
+    .reg .f32 %f<3>;
+    .reg .u64 %rd<2>;
+    ld.param.u64 %rd0, [out_ptr];
+    ld.const.v2.f32 {%f0, %f1}, [cv];
+    st.global.v2.f32 [%rd0], {%f0, %f1};
+    ret;
+}

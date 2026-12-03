@@ -12,8 +12,11 @@ from cuda_translator.frontend.ptx_parser import PTXParser
 from cuda_translator.transform.warp_to_wavefront import WarpToWavefrontPass
 from cuda_translator.transform.lds_normalizer import LDSNormalizerPass
 from cuda_translator.transform.matrix_accelerator import MatrixAcceleratorPass
+from cuda_translator.transform.function_inliner import FunctionInlinerPass
+from cuda_translator.transform.optimizer import ExecutionOptimizerPass
 from cuda_translator.backend.vulkan_backend import VulkanBackend
 from cuda_translator.backend.hip_backend import HIPBackend
+from cuda_translator.backend.tpu_backend import TPUBackend
 
 
 console = Console()
@@ -39,9 +42,13 @@ def cmd_translate(args: argparse.Namespace) -> int:
 
     # Transformation Passes
     wavefront_size = 64 if args.target == "hip" else 32
+    inliner_pass = FunctionInlinerPass()
     warp_pass = WarpToWavefrontPass(target_wavefront_size=wavefront_size)
     lds_pass = LDSNormalizerPass()
     matrix_pass = MatrixAcceleratorPass(target_backend=args.target)
+
+    console.print("[dim]Running Device Subroutine Inlining Pass...[/]")
+    inliner_pass.run_on_module(module)
 
     console.print("[dim]Running Warp-to-Wavefront Scheduling Pass...[/]")
     warp_pass.run_on_module(module)
@@ -52,12 +59,19 @@ def cmd_translate(args: argparse.Namespace) -> int:
     console.print("[dim]Running Matrix Acceleration Routing Pass...[/]")
     matrix_pass.run_on_module(module)
 
+    if getattr(args, "optimize", True):
+        console.print("[dim]Running Execution Speed & Throughput Optimization Pass...[/]")
+        ExecutionOptimizerPass().run_on_module(module)
+
     # Code Generation
     if args.target == "vulkan":
         backend = VulkanBackend()
         emitted_code = backend.generate(module)
     elif args.target == "hip":
         backend = HIPBackend(target_wavefront_size=wavefront_size)
+        emitted_code = backend.generate(module)
+    elif args.target == "tpu":
+        backend = TPUBackend()
         emitted_code = backend.generate(module)
     else:
         console.print(f"[bold red]Unsupported target:[/] {args.target}")
@@ -114,9 +128,12 @@ def main() -> None:
     # Translate subcommand
     translate_parser = subparsers.add_parser("translate", help="Translate PTX kernel to target architecture")
     translate_parser.add_argument("input", help="Path to input .ptx file")
-    translate_parser.add_argument("--target", "-t", choices=["vulkan", "hip"], default="vulkan",
-                                  help="Target architecture backend (vulkan, hip)")
+    translate_parser.add_argument("--target", "-t", choices=["vulkan", "hip", "tpu"], default="vulkan",
+                                  help="Target architecture backend (vulkan, hip, tpu)")
     translate_parser.add_argument("--output", "-o", help="Output file path (default: stdout)")
+    translate_parser.add_argument("--optimize", "-O", dest="optimize", action="store_true", help="Enable speed and throughput optimization passes (default: enabled)")
+    translate_parser.add_argument("--no-opt", dest="optimize", action="store_false", help="Disable speed optimization passes")
+    translate_parser.set_defaults(optimize=True)
 
     # Inspect subcommand
     inspect_parser = subparsers.add_parser("inspect", help="Inspect Neutral IR from a PTX file")

@@ -40,6 +40,10 @@ class LDSNormalizerPass:
         if padded_allocations:
             for block in kernel.blocks:
                 for inst in block.instructions:
-                    if isinstance(inst, (LoadInst, StoreInst)) and inst.space == AddressSpace.SHARED:
-                        # Ensure offset accommodates alignment padding if mapped
-                        pass
+                    if isinstance(inst, (LoadInst, StoreInst)) and inst.space == AddressSpace.SHARED and inst.ptr in padded_allocations:
+                        pad_elems = padded_allocations[inst.ptr]
+                        elem_bytes = max(1, getattr(inst.data_type, "bitwidth", 32) // 8)
+                        stride_bytes = self.target_bank_count * elem_bytes
+                        if inst.offset >= stride_bytes and stride_bytes > 0:
+                            num_rows = inst.offset // stride_bytes
+                            inst.offset += num_rows * pad_elems * elem_bytes

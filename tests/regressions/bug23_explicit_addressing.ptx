@@ -1,0 +1,42 @@
+// Explicit address arithmetic as clang writes it: a global index from an
+// integer mad, a signed bounds check, widening multiplies, and a shared byte
+// array addressed through a register.
+.version 7.8
+.target sm_80
+.address_size 64
+.visible .entry k(
+	.param .u64 .ptr .align 1 k_param_0,
+	.param .u64 .ptr .align 1 k_param_1,
+	.param .u32 k_param_2
+)
+{
+	.reg .pred 	%p<2>;
+	.reg .b32 	%r<9>;
+	.reg .b64 	%rd<10>;
+	.shared .align 4 .b8 tile[128];
+	ld.param.b64 	%rd1, [k_param_0];
+	ld.param.b64 	%rd2, [k_param_1];
+	ld.param.b32 	%r1, [k_param_2];
+	cvta.to.global.u64 	%rd3, %rd1;
+	cvta.to.global.u64 	%rd4, %rd2;
+	mov.u32 	%r2, %ctaid.x;
+	mov.u32 	%r3, %ntid.x;
+	mov.u32 	%r4, %tid.x;
+	mad.lo.s32 	%r5, %r2, %r3, %r4;
+	setp.ge.s32 	%p1, %r5, %r1;
+	@%p1 bra 	$L_end;
+	mul.wide.s32 	%rd5, %r5, 4;
+	add.s64 	%rd6, %rd3, %rd5;
+	ld.global.b32 	%r6, [%rd6];
+	mul.wide.u32 	%rd7, %r4, 4;
+	mov.b64 	%rd8, tile;
+	add.s64 	%rd8, %rd8, %rd7;
+	st.shared.b32 	[%rd8], %r6;
+	bar.sync 	0;
+	ld.shared.b32 	%r7, [%rd8];
+	add.s32 	%r8, %r7, %r5;
+	add.s64 	%rd9, %rd4, %rd5;
+	st.global.b32 	[%rd9], %r8;
+$L_end:
+	ret;
+}

@@ -1,0 +1,26 @@
+[package]
+name = "cuda_translator"
+version = "0.1.0"
+edition = "2021"
+description = "Rust port of the CUDA_Translator compiler core (PTX/fatbin -> IR -> passes -> HIP / Vulkan GLSL / TPU)"
+license = "MIT"
+authors = ["Josh"]
+publish = false
+
+[lib]
+name = "cuda_translator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cuda-translator-rs"
+path = "src/bin/cuda-translator-rs.rs"
+
+[dependencies]
+indexmap = "2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+[profile.release]
+debug = false
+
+[workspace]
+members = [".", "difftool", "interposer"]

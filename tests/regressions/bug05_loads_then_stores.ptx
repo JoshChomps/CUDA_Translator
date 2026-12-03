@@ -1,0 +1,13 @@
+.version 7.8
+.target sm_80
+.visible .entry copy2(.param .u64 a_ptr, .param .u64 out_ptr)
+{
+    .reg .f32 %f<4>;
+    .reg .u64 %rd<3>;
+    ld.param.u64 %rd0, [a_ptr];
+    ld.global.f32 %f0, [%rd0];
+    ld.global.f32 %f1, [%rd0 + 4];
+    st.global.f32 [%rd0 + 8], %f0;
+    st.global.f32 [%rd0 + 12], %f1;
+    ret;
+}

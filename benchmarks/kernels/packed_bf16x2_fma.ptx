@@ -1,0 +1,38 @@
+// PTX Assembly for Vectorized BFloat16 Fused Multiply-Add (fma.rn.bf16x2)
+// Direct algorithmic derivation from Kinesis sim_harness/ptx_bf162_emu.c
+.version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry packed_bf16x2_gemm_step(
+    .param .u64 a_ptr,
+    .param .u64 b_ptr,
+    .param .u64 c_ptr,
+    .param .u64 d_ptr
+)
+{
+    .reg .b32   %r<10>;
+    .reg .b64   %rd<10>;
+
+    // Thread ID
+    mov.u32         %r0, %tid.x;
+
+    // Load pointers
+    ld.param.u64    %rd0, [a_ptr];
+    ld.param.u64    %rd1, [b_ptr];
+    ld.param.u64    %rd2, [c_ptr];
+    ld.param.u64    %rd3, [d_ptr];
+
+    // Load packed pairs (2 x bf16 packed into 32-bit registers)
+    ld.global.u32   %r1, [%rd0];
+    ld.global.u32   %r2, [%rd1];
+    ld.global.u32   %r3, [%rd2];
+
+    // Execute packed FMA: D = A * B + C
+    fma.rn.bf16x2   %r4, %r1, %r2, %r3;
+
+    // Store packed result
+    st.global.u32   [%rd3], %r4;
+
+    ret;
+}

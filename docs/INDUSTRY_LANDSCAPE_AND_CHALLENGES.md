@@ -16,6 +16,7 @@ Attempts to run CUDA software on non-NVIDIA hardware fall into two distinct phil
 | **HIPIFY**<br>*(AMD)* | **Source AST / Regex**<br>(`hipify-clang`, `hipify-perl`) | AMD HIP C++ | **Manual source porting tool**.<br>Performs syntactic text replacement. | Official AMD tool. Breaks on inline PTX assembly, complex warp ballot logic, and memory-bank assumptions. |
 | **DPC++ / DPCT**<br>*(Intel oneAPI)* | **Source AST Translation** | SYCL / oneAPI | **One-time code migration**.<br>Converts CUDA C++ to SYCL. | Requires extensive manual developer cleanup after translation. |
 | **Coriander** | **Source / IR** | OpenCL 1.2 | Recompilation targeting standard OpenCL. | Limited to older OpenCL 1.2 features; lacks modern subgroup and tensor core acceleration. |
+| **Nouveau / Nova / `nvdriver`** | **Ring 0 Kernel Driver**<br>(Linux `/dev/nvidia*` `ioctl`) | Physical NVIDIA Silicon | **Keeps closed CUDA user-space**.<br>Replaces `nvidia.ko` at the OS kernel layer. | Targets NVIDIA hardware only; does not perform PTX/IR translation for non-NVIDIA accelerators (`nvdriver` remains experimental and primarily V100-focused). |
 
 ---
 
@@ -47,7 +48,7 @@ Why is a universal, seamless "Wine for CUDA" so difficult to achieve? The indust
 * Mapping these to target memory models (e.g., Vulkan memory model or AMD flat address spaces) without inserting overly conservative global cache flushes is critical to avoiding bandwidth collapse.
 
 ### C. The Proprietary Closed Ecosystem (`cu*` Libraries)
-* Real-world AI applications (vLLM, TensorRT-LLM, PyTorch) rarely execute raw CUDA kernels in isolation. They rely heavily on NVIDIA's proprietary closed-source libraries:
+* Real-world high-performance compute and deep-learning workloads (vLLM, TensorRT-LLM, PyTorch) rarely execute raw CUDA kernels in isolation. They rely heavily on NVIDIA's proprietary closed-source libraries:
   * **cuBLAS**: Highly tuned GEMM routines.
   * **cuDNN**: Deep neural network convolution and normalization primitives.
   * **NCCL**: High-performance multi-GPU collective communications.

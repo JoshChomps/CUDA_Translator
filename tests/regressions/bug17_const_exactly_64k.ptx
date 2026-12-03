@@ -1,0 +1,13 @@
+.version 7.8
+.target sm_80
+.address_size 64
+.const .u32 a[16000];
+.const .u32 b[384];
+.visible .entry k(.param .u64 p)
+{
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<2>;
+    ld.param.u64 %rd0, [p];
+    mov.u32 %r1, %r0;
+    ret;
+}

@@ -1,22 +1,72 @@
 """AMD ROCm / HIP C++ Kernel Code Generator."""
 
 from __future__ import annotations
-from typing import List, Any
+import struct
+import math
+from typing import List, Dict, Any, Optional
 from cuda_translator.ir.module import Module, Kernel
 from cuda_translator.ir.instructions import (
     Instruction, AllocaInst, LoadInst, StoreInst, BinaryOpInst, UnaryOpInst,
-    FusedMultiplyAddInst, CompareInst, ConvertInst, BranchInst, BarrierInst,
-    SubgroupShuffleInst, SubgroupBallotInst, CooperativeMatrixLoadInst,
+    FusedMultiplyAddInst, VectorFmaInst, Lop3Inst, CompareInst, ConvertInst, SelectInst, AtomicOpInst,
+    BranchInst, BarrierInst,
+    SubgroupShuffleInst, SubgroupBallotInst, SubgroupReduceInst,
+    Dp4aInst, PrmtInst, BfeInst, BfiInst,
+    AsyncCopyInst, AsyncWaitInst,
+    CooperativeMatrixLoadInst,
     CooperativeMatrixStoreInst, CooperativeMatrixMulAddInst, ReturnInst
 )
-from cuda_translator.ir.types import AddressSpace
+from cuda_translator.ir.types import AddressSpace, CooperativeMatrixType
+
+# Plain numeric types the backend converts between: name -> (is_float, bits).
+_NUM_TYPES = {
+    "f32": (True, 32), "f64": (True, 64),
+    "s8": (False, 8), "s16": (False, 16), "s32": (False, 32), "s64": (False, 64),
+    "u8": (False, 8), "u16": (False, 16), "u32": (False, 32), "u64": (False, 64),
+    "b8": (False, 8), "b16": (False, 16), "b32": (False, 32), "b64": (False, 64),
+}
+
+
+def _num(t: Any) -> Optional[tuple[bool, int]]:
+    return None if t is None else _NUM_TYPES.get(str(t).lower())
+
+
+def _as_float(expr: str, bits: int) -> str:
+    return f"__uint_as_float({expr})" if bits == 32 else f"__longlong_as_double({expr})"
+
+
+def _as_bits(expr: str, bits: int) -> str:
+    return f"__float_as_uint({expr})" if bits == 32 else f"__double_as_longlong({expr})"
+
+
+def _is_hex(s: str) -> bool:
+    return bool(s) and all(ch in "0123456789abcdefABCDEF" for ch in s)
+
+
+def _deref(ctype: str, base: str, off: int) -> str:
+    """The value at byte address `base + off`."""
+    addr = f"{base} + {off}" if off else base
+    return f"(*(({ctype}*)(uintptr_t)({addr})))"
 
 
 class HIPBackend:
     """Emits native AMD ROCm / HIP C++ kernels from Neutral IR."""
 
+    SPECIAL_REGS = {
+        "%tid.x": "tid_x", "%tid.y": "tid_y", "%tid.z": "tid_z",
+        "%ctaid.x": "ctaid_x", "%ctaid.y": "ctaid_y", "%ctaid.z": "ctaid_z",
+        "%ntid.x": "ntid_x", "%ntid.y": "ntid_y", "%ntid.z": "ntid_z",
+        "%nctaid.x": "nctaid_x", "%nctaid.y": "nctaid_y", "%nctaid.z": "nctaid_z",
+    }
+
     def __init__(self, target_wavefront_size: int = 64) -> None:
         self.target_wavefront_size = target_wavefront_size
+        # Per-kernel context, set by _emit_kernel.
+        self._regs: Dict[str, Any] = {}
+        self._ptr_regs: set = set()
+        self._addr_regs: set = set()
+        self._addr_syms: set = set()
+        self._params: Dict[str, Any] = {}
+        self._shared_bits: Dict[str, int] = {}
 
     def generate(self, module: Module) -> str:
         """Generate full HIP C++ compilation unit."""
@@ -37,42 +87,148 @@ class HIPBackend:
     def _emit_kernel(self, kernel: Kernel) -> List[str]:
         lines: List[str] = []
 
+        # Map shared memory allocation sizes and pointer registers to parameter names & types
+        shared_counts: Dict[str, int] = {alloc.name: alloc.count for alloc in kernel.shared_allocs}
+        ptr_reg_info: Dict[str, tuple[str, str]] = {}  # reg_name -> (param_name, elem_type_str)
+        for block in kernel.blocks:
+            for inst in block.instructions:
+                if isinstance(inst, LoadInst) and inst.space == AddressSpace.PARAM:
+                    for p in kernel.params:
+                        if p.is_pointer and (p.name == inst.ptr or p.name in inst.ptr):
+                            elem_type = p.pointee_type if p.pointee_type else p.data_type
+                            ptr_reg_info[self._clean_reg_name(inst.dest)] = (p.name, self._map_type(elem_type))
+                elif isinstance(inst, ConvertInst):
+                    src_clean = self._clean_reg_name(inst.src)
+                    if src_clean in ptr_reg_info:
+                        ptr_reg_info[self._clean_reg_name(inst.dest)] = ptr_reg_info[src_clean]
+                elif isinstance(inst, BinaryOpInst) and inst.op in ("add", "sub"):
+                    s1_clean = self._clean_reg_name(inst.src1)
+                    s2_clean = self._clean_reg_name(inst.src2)
+                    if s1_clean in ptr_reg_info:
+                        ptr_reg_info[self._clean_reg_name(inst.dest)] = ptr_reg_info[s1_clean]
+                    elif s2_clean in ptr_reg_info:
+                        ptr_reg_info[self._clean_reg_name(inst.dest)] = ptr_reg_info[s2_clean]
+
+        # Registers holding absolute byte addresses are integers, not typed pointers.
+        self._addr_regs = self._address_regs(kernel)
+        for r in self._addr_regs:
+            ptr_reg_info.pop(r, None)
+        self._regs = kernel.registers
+        self._ptr_regs = set(ptr_reg_info)
+        self._global_syms = {a.name for a in getattr(kernel, "global_allocs", [])}
+        self._addr_syms = (
+            {p.name for p in kernel.params if p.is_pointer}
+            | {a.name for a in kernel.shared_allocs}
+            | {a.name for a in getattr(kernel, "local_allocs", [])}
+            | {a.name for a in getattr(kernel, "const_allocs", [])}
+            | self._global_syms
+        )
+        self._params = {self._clean_reg_name(p.name): p for p in kernel.params}
+        self._shared_bits = {a.name: getattr(a.element_type, "bitwidth", 32) for a in kernel.shared_allocs}
+
         # Build parameter list
         param_strs = []
         for param in kernel.params:
-            hip_type = self._map_type(param.data_type)
             if param.is_pointer:
+                elem_type = param.pointee_type if param.pointee_type else param.data_type
+                hip_type = self._map_type(elem_type)
                 param_strs.append(f"{hip_type}* __restrict__ {param.name}")
             else:
-                param_strs.append(f"{hip_type} {param.name}")
+                param_strs.append(f"{self._map_type(param.data_type)} {param.name}")
+
+        # Emit module-scope global device variables (.global)
+        for alloc in getattr(kernel, "global_allocs", []):
+            elem_type = self._map_type(alloc.element_type)
+            lines.append(f"__device__ {elem_type} {alloc.name}[{max(1, alloc.count)}];")
+
+        # Emit module-scope constant memory allocations (__constant__)
+        for alloc in getattr(kernel, "const_allocs", []):
+            elem_type = self._map_type(alloc.element_type)
+            lines.append(f"__constant__ {elem_type} {alloc.name}[{alloc.count}];")
 
         params_joined = ", ".join(param_strs)
         lines.append(f"__global__ void {kernel.name}({params_joined}) {{")
         lines.append("    // Thread and block indexing")
         lines.append("    unsigned int tid_x = threadIdx.x;")
+        lines.append("    unsigned int tid_y = threadIdx.y;")
+        lines.append("    unsigned int tid_z = threadIdx.z;")
         lines.append("    unsigned int ctaid_x = blockIdx.x;")
+        lines.append("    unsigned int ctaid_y = blockIdx.y;")
+        lines.append("    unsigned int ctaid_z = blockIdx.z;")
         lines.append("    unsigned int ntid_x = blockDim.x;")
-        lines.append("    unsigned int global_idx = ctaid_x * ntid_x + tid_x;")
+        lines.append("    unsigned int ntid_y = blockDim.y;")
+        lines.append("    unsigned int ntid_z = blockDim.z;")
+        lines.append("    unsigned int nctaid_x = gridDim.x;")
+        lines.append("    unsigned int nctaid_y = gridDim.y;")
+        lines.append("    unsigned int nctaid_z = gridDim.z;")
+        lines.append("    unsigned int global_idx = (ctaid_z * nctaid_y * nctaid_x + ctaid_y * nctaid_x + ctaid_x) * (ntid_x * ntid_y * ntid_z) + (tid_z * ntid_y * ntid_x + tid_y * ntid_x + tid_x);")
         lines.append("")
+
+        # Wavefront-64 Active Thread Masking
+        if getattr(kernel, "masked_half_wavefront", False):
+            lines.append("    // Masked Half-Wavefront Execution: Upper 32 threads disabled for 32-lane warp semantics")
+            lines.append("    if ((tid_x % 64) >= 32) return;")
+            lines.append("")
+        elif getattr(kernel, "dual_warp_coalesced", False):
+            lines.append("    // Dual-Warp Coalesced Lane Decomposition")
+            lines.append("    unsigned int lane_id = tid_x % 32;")
+            lines.append("    unsigned int warp_id = tid_x / 32;")
+            lines.append("")
 
         # Emit shared memory allocations (__shared__)
         for alloc in kernel.shared_allocs:
             elem_type = self._map_type(alloc.element_type)
-            lines.append(f"    __shared__ {elem_type} {alloc.name}[{alloc.count}];")
+            if getattr(alloc, "is_dynamic", False) or alloc.count == 0:
+                lines.append(f"    extern __shared__ {elem_type} {alloc.name}[];")
+            else:
+                # a byte array (clang's `.shared .align 4 .b8 tile[128]`) is read at wider types
+                align = " __attribute__((aligned(16)))" if getattr(alloc.element_type, "bitwidth", 32) == 8 else ""
+                lines.append(f"    __shared__{align} {elem_type} {alloc.name}[{alloc.count}];")
+
+        # Emit thread-private stack allocations (.local)
+        for alloc in getattr(kernel, "local_allocs", []):
+            elem_type = self._map_type(alloc.element_type)
+            lines.append(f"    {elem_type} {alloc.name}[{alloc.count}] = {{}};")
+
+        # Collect WMMA fragment layouts for A/B template declaration
+        frag_layouts: Dict[str, str] = {
+            inst.dest_frag: inst.layout
+            for block in kernel.blocks
+            for inst in block.instructions
+            if isinstance(inst, CooperativeMatrixLoadInst)
+        }
 
         # Declare registers
         for reg_name, reg_type in kernel.registers.items():
             clean_reg = self._clean_reg_name(reg_name)
-            hip_type = self._map_type(reg_type)
-            lines.append(f"    {hip_type} {clean_reg};")
+            if clean_reg in ptr_reg_info:
+                # Typed pointer register
+                _, elem_str = ptr_reg_info[clean_reg]
+                lines.append(f"    {elem_str}* {clean_reg} = nullptr;")
+            elif isinstance(reg_type, CooperativeMatrixType):
+                role_map = {
+                    "matrix_a": "rocwmma::matrix_a",
+                    "matrix_b": "rocwmma::matrix_b",
+                    "accumulator": "rocwmma::accumulator"
+                }
+                elem_str = self._map_type(reg_type.element_type)
+                role_str = role_map.get(reg_type.use, "rocwmma::accumulator")
+                layout_suffix = ""
+                if frag_layouts.get(reg_name) == "col_major" and reg_type.use in ("matrix_a", "matrix_b"):
+                    layout_suffix = ", rocwmma::mem_col_major"
+                lines.append(f"    rocwmma::fragment<{role_str}, {reg_type.rows}, {reg_type.cols}, {reg_type.cols}, {elem_str}{layout_suffix}> {clean_reg};")
+            else:
+                hip_type = self._map_type(reg_type)
+                lines.append(f"    {hip_type} {clean_reg} = {{}};")
 
         lines.append("")
 
         # Emit instructions
         for block in kernel.blocks:
-            lines.append(f"    // Block: {block.label}")
+            clean_lbl = self._clean_label(block.label)
+            lines.append(f"  {clean_lbl}:")
             for inst in block.instructions:
-                code = self._emit_instruction(inst, kernel)
+                code = self._emit_instruction(inst, kernel, ptr_reg_info, shared_counts)
                 if code:
                     lines.append(f"    {code}")
 
@@ -80,86 +236,274 @@ class HIPBackend:
         lines.append("")
         return lines
 
-    def _emit_instruction(self, inst: Instruction, kernel: Kernel) -> str:
+    def _emit_instruction(self, inst: Instruction, kernel: Kernel, ptr_reg_info: Dict[str, tuple[str, str]], shared_counts: Dict[str, int] = None) -> str:
+        shared_counts = shared_counts or {}
         guard = ""
         if inst.predicate:
-            p_name = self._clean_reg_name(inst.predicate)
+            p_name = self._resolve_operand(inst.predicate)
             guard = f"if (!{p_name}) " if inst.pred_negated else f"if ({p_name}) "
 
         if isinstance(inst, LoadInst):
-            dest = self._clean_reg_name(inst.dest)
-            if inst.space == AddressSpace.PARAM:
-                return f"{guard}{dest} = {self._clean_reg_name(inst.ptr)};"
-            elif inst.space == AddressSpace.SHARED:
-                return f"{guard}{dest} = {self._clean_reg_name(inst.ptr)}[tid_x];"
+            dest_raw = inst.dest.strip()
+            clean_ptr = self._clean_reg_name(inst.ptr)
+            elem_bytes = max(1, getattr(inst.data_type, "bitwidth", 32) // 8)
+            offset_idx = inst.offset // elem_bytes
+            idx_str = f"global_idx + {offset_idx}" if offset_idx != 0 else "global_idx"
+            shared_idx = "0" if shared_counts.get(clean_ptr, 0) == 1 else (
+                f"tid_x + {offset_idx}" if offset_idx != 0 else "tid_x"
+            )
+
+            if dest_raw.startswith("{") and dest_raw.endswith("}"):
+                regs = [self._clean_reg_name(r) for r in dest_raw[1:-1].split(",") if r.strip()]
+                components = ["x", "y", "z", "w"]
+                assigns = []
+                hip_vtype = self._map_type(inst.data_type)
+                is_already_vtype = (clean_ptr in ptr_reg_info and ptr_reg_info[clean_ptr][1] == hip_vtype)
+                ptr_expr = clean_ptr if is_already_vtype else f"(({hip_vtype}*){clean_ptr})"
+                for i, r in enumerate(regs):
+                    comp = components[i] if i < len(components) else "x"
+                    if clean_ptr in self._addr_regs:
+                        assigns.append(f"{r} = {_deref(hip_vtype, clean_ptr, inst.offset)}.{comp};")
+                    elif inst.space == AddressSpace.GLOBAL:
+                        assigns.append(f"{r} = {ptr_expr}[{idx_str}].{comp};")
+                    elif inst.space == AddressSpace.SHARED:
+                        vec_idx = f"(tid_x * {len(regs)} + {i}) + {offset_idx}" if offset_idx != 0 else f"tid_x * {len(regs)} + {i}"
+                        assigns.append(f"{r} = {clean_ptr}[{vec_idx}];")
+                return f"{guard}" + " ".join(assigns)
             else:
-                return f"{guard}{dest} = {self._clean_reg_name(inst.ptr)}[global_idx];"
+                dest = self._resolve_operand(inst.dest)
+                ctype = self._map_type(inst.data_type)
+                if inst.space == AddressSpace.PARAM:
+                    if self._clean_reg_name(inst.dest) in self._ptr_regs:
+                        return f"{guard}{dest} = {clean_ptr};"
+                    param = self._params.get(clean_ptr)
+                    if param is not None and param.is_pointer:
+                        return f"{guard}{dest} = ((uint64_t)(uintptr_t){clean_ptr});"
+                    ptype = param.data_type if param is not None else self._regs.get(inst.ptr.strip())
+                    return guard + self._assign(inst.dest, clean_ptr, ptype)
+                if clean_ptr in self._addr_regs:
+                    return guard + self._assign(inst.dest, _deref(ctype, clean_ptr, inst.offset), inst.data_type)
+                if inst.space == AddressSpace.SHARED:
+                    narrow = self._shared_bytes(clean_ptr, inst, ctype, shared_counts)
+                    if narrow:
+                        return guard + self._assign(inst.dest, narrow, inst.data_type)
+                    return f"{guard}{dest} = {clean_ptr}[{shared_idx}];"
+                elif inst.space in (AddressSpace.LOCAL, AddressSpace.CONSTANT):
+                    return f"{guard}{dest} = {clean_ptr}[{offset_idx}];"
+                elif clean_ptr in getattr(self, "_global_syms", set()):
+                    return f"{guard}{dest} = {clean_ptr}[{offset_idx}];"
+                elif self._is_int_reg(inst.ptr):
+                    return guard + self._assign(inst.dest, self._indexed(ctype, clean_ptr, inst.offset), inst.data_type)
+                else:
+                    return f"{guard}{dest} = {clean_ptr}[{idx_str}];"
 
         elif isinstance(inst, StoreInst):
-            src = self._clean_reg_name(inst.src)
-            if inst.space == AddressSpace.SHARED:
-                return f"{guard}{self._clean_reg_name(inst.ptr)}[tid_x] = {src};"
+            src_raw = inst.src.strip()
+            clean_ptr = self._clean_reg_name(inst.ptr)
+            elem_bytes = max(1, getattr(inst.data_type, "bitwidth", 32) // 8)
+            offset_idx = inst.offset // elem_bytes
+            idx_str = f"global_idx + {offset_idx}" if offset_idx != 0 else "global_idx"
+            shared_idx = "0" if shared_counts.get(clean_ptr, 0) == 1 else (
+                f"tid_x + {offset_idx}" if offset_idx != 0 else "tid_x"
+            )
+
+            if src_raw.startswith("{") and src_raw.endswith("}"):
+                regs = [self._clean_reg_name(r) for r in src_raw[1:-1].split(",") if r.strip()]
+                hip_type = self._map_type(inst.data_type)
+                val_expr = f"{hip_type}{{{', '.join(regs)}}}"
+                is_already_vtype = (clean_ptr in ptr_reg_info and ptr_reg_info[clean_ptr][1] == hip_type)
+                ptr_expr = clean_ptr if is_already_vtype else f"(({hip_type}*){clean_ptr})"
+                if clean_ptr in self._addr_regs:
+                    return f"{guard}{_deref(hip_type, clean_ptr, inst.offset)} = {val_expr};"
+                if inst.space == AddressSpace.GLOBAL:
+                    return f"{guard}{ptr_expr}[{idx_str}] = {val_expr};"
+                elif inst.space == AddressSpace.SHARED:
+                    assigns = []
+                    for i, r in enumerate(regs):
+                        vec_idx = f"(tid_x * {len(regs)} + {i}) + {offset_idx}" if offset_idx != 0 else f"tid_x * {len(regs)} + {i}"
+                        assigns.append(f"{clean_ptr}[{vec_idx}] = {r};")
+                    return f"{guard}" + " ".join(assigns)
             else:
-                return f"{guard}{self._clean_reg_name(inst.ptr)}[global_idx] = {src};"
+                ctype = self._map_type(inst.data_type)
+                src = self._operand(inst.src, inst.data_type)
+                if inst.space == AddressSpace.PARAM:
+                    # `st.param [param0], %r` before a call: a move into the parameter register
+                    return guard + self._assign(inst.ptr, src, inst.data_type)
+                if clean_ptr in self._addr_regs:
+                    return f"{guard}{_deref(ctype, clean_ptr, inst.offset)} = {src};"
+                if inst.space == AddressSpace.SHARED:
+                    narrow = self._shared_bytes(clean_ptr, inst, ctype, shared_counts)
+                    if narrow:
+                        return f"{guard}{narrow} = {src};"
+                    return f"{guard}{clean_ptr}[{shared_idx}] = {src};"
+                elif inst.space == AddressSpace.LOCAL:
+                    return f"{guard}{clean_ptr}[{offset_idx}] = {src};"
+                elif clean_ptr in getattr(self, "_global_syms", set()):
+                    return f"{guard}{clean_ptr}[{offset_idx}] = {src};"
+                elif self._is_int_reg(inst.ptr):
+                    return f"{guard}{self._indexed(ctype, clean_ptr, inst.offset)} = {src};"
+                else:
+                    return f"{guard}{clean_ptr}[{idx_str}] = {src};"
 
         elif isinstance(inst, BinaryOpInst):
-            dest = self._clean_reg_name(inst.dest)
-            s1 = self._clean_reg_name(inst.src1)
-            s2 = self._clean_reg_name(inst.src2)
+            dt = getattr(inst, "data_type", None)
+            wide = self._wide_type(dt, inst.dest) if inst.op == "mul" else None
+            if wide:
+                # mul.wide: the product of the sign- or zero-extended operands
+                s1 = self._operand(inst.src1, dt, cast_int=True)
+                s2 = self._operand(inst.src2, dt, cast_int=True)
+                return guard + self._assign(inst.dest, f"({wide})({s1}) * ({wide})({s2})", None)
+            signed_sensitive = inst.op in ("div", "rem", "min", "max", "shr")
+            s1 = self._operand(inst.src1, dt, cast_int=signed_sensitive)
+            if inst.op in ("shl", "shr"):
+                s2 = self._resolve_operand(inst.src2)
+            else:
+                s2 = self._operand(inst.src2, dt, cast_int=signed_sensitive)
+            if inst.op in ("min", "max"):
+                return guard + self._assign(inst.dest, f"{inst.op}({s1}, {s2})", dt)
             op_map = {
                 "add": "+", "sub": "-", "mul": "*", "div": "/", "rem": "%",
                 "and": "&", "or": "|", "xor": "^", "shl": "<<", "shr": ">>"
             }
             sym = op_map.get(inst.op, "+")
-            return f"{guard}{dest} = {s1} {sym} {s2};"
+            return guard + self._assign(inst.dest, f"{s1} {sym} {s2}", dt)
 
         elif isinstance(inst, UnaryOpInst):
-            dest = self._clean_reg_name(inst.dest)
-            s = self._clean_reg_name(inst.src)
-            if inst.op == "neg":
-                return f"{guard}{dest} = -{s};"
-            elif inst.op == "not":
-                return f"{guard}{dest} = ~{s};"
-            elif inst.op == "sqrt":
-                return f"{guard}{dest} = sqrtf({s});"
-            elif inst.op == "rsqrt":
-                return f"{guard}{dest} = rsqrtf({s});"
-            return f"{guard}{dest} = {s};"
+            dt = getattr(inst, "data_type", None)
+            s = self._operand(inst.src, dt)
+            exprs = {
+                "neg": f"-{s}", "not": f"~{s}", "abs": f"fabsf({s})", "sqrt": f"sqrtf({s})",
+                "rsqrt": f"rsqrtf({s})", "rcp": f"(1.0f / ({s}))", "sin": f"sinf({s})",
+                "cos": f"cosf({s})", "ex2": f"exp2f({s})", "lg2": f"log2f({s})",
+                "popc": f"__popc({s})", "clz": f"__clz({s})", "brev": f"__brev({s})",
+            }
+            return guard + self._assign(inst.dest, exprs.get(inst.op, s), dt)
+
+        elif isinstance(inst, Dp4aInst):
+            dest = self._resolve_operand(inst.dest)
+            sa = self._resolve_operand(inst.src_a)
+            sb = self._resolve_operand(inst.src_b)
+            sc = self._resolve_operand(inst.src_c)
+            ca = "int8_t" if getattr(inst.a_type, "is_signed", True) else "uint8_t"
+            cb = "int8_t" if getattr(inst.b_type, "is_signed", True) else "uint8_t"
+            terms = [
+                f"(int)(({ca})((({sa}) >> {k * 8}) & 0xFF)) * (int)(({cb})((({sb}) >> {k * 8}) & 0xFF))"
+                for k in range(4)
+            ]
+            return f"{guard}{dest} = (int)({sc}) + ({' + '.join(terms)}); /* dp4a */"
+
+        elif isinstance(inst, PrmtInst):
+            dest = self._resolve_operand(inst.dest)
+            sa = self._resolve_operand(inst.src_a)
+            sb = self._resolve_operand(inst.src_b)
+            sel = self._resolve_operand(inst.selector)
+            return f"{guard}{dest} = __byte_perm({sa}, {sb}, {sel});"
+
+        elif isinstance(inst, BfeInst):
+            dest = self._resolve_operand(inst.dest)
+            src = self._resolve_operand(inst.src)
+            pos = self._resolve_operand(inst.bit_pos)
+            length = self._resolve_operand(inst.bit_len)
+            return f"{guard}{dest} = (((uint32_t)({src}) >> ({pos})) & ((1u << ({length})) - 1u));"
+
+        elif isinstance(inst, BfiInst):
+            dest = self._resolve_operand(inst.dest)
+            ins = self._resolve_operand(inst.src_insert)
+            base = self._resolve_operand(inst.src_base)
+            pos = self._resolve_operand(inst.bit_pos)
+            length = self._resolve_operand(inst.bit_len)
+            return f"{guard}{dest} = ((({base}) & ~(((1u << ({length})) - 1u) << ({pos}))) | ((({ins}) << ({pos})) & (((1u << ({length})) - 1u) << ({pos}))));"
+
+        elif isinstance(inst, SelectInst):
+            dt = getattr(inst, "data_type", None)
+            s1 = self._operand(inst.src1, dt)
+            s2 = self._operand(inst.src2, dt)
+            c = self._resolve_operand(inst.cond)
+            return guard + self._assign(inst.dest, f"({c}) ? ({s1}) : ({s2})", dt)
+
+        elif isinstance(inst, AtomicOpInst):
+            dt = getattr(inst, "data_type", None)
+            clean_ptr = self._clean_reg_name(inst.ptr)
+            if clean_ptr in self._addr_regs:
+                addr = f"(({self._map_type(dt)}*)(uintptr_t)({clean_ptr}))"
+            else:
+                idx_str = "global_idx" if inst.space == AddressSpace.GLOBAL else ("0" if shared_counts.get(clean_ptr, 0) == 1 else "tid_x")
+                addr = f"&{clean_ptr}[{idx_str}]"
+            src = self._operand(inst.src, dt)
+            funcs = {"min": "atomicMin", "max": "atomicMax", "and": "atomicAnd", "or": "atomicOr",
+                     "xor": "atomicXor", "exch": "atomicExch"}
+            if inst.op == "cas":
+                cmp_val = self._operand(inst.src_compare, dt)
+                return guard + self._assign(inst.dest, f"atomicCAS({addr}, {cmp_val}, {src})", dt)
+            return guard + self._assign(inst.dest, f"{funcs.get(inst.op, 'atomicAdd')}({addr}, {src})", dt)
 
         elif isinstance(inst, FusedMultiplyAddInst):
-            dest = self._clean_reg_name(inst.dest)
-            sa = self._clean_reg_name(inst.src_a)
-            sb = self._clean_reg_name(inst.src_b)
-            sc = self._clean_reg_name(inst.src_c)
-            return f"{guard}{dest} = fmaf({sa}, {sb}, {sc});"
+            dt = inst.data_type
+            n = _num(dt)
+            if n is not None and not n[0]:
+                # integer mad.lo / mad.wide: no fmaf
+                wide = self._wide_type(dt, inst.dest)
+                if wide:
+                    sa = self._operand(inst.src_a, dt, cast_int=True)
+                    sb = self._operand(inst.src_b, dt, cast_int=True)
+                    sc = self._resolve_operand(inst.src_c)
+                    return guard + self._assign(inst.dest, f"({wide})({sa}) * ({wide})({sb}) + {sc}", None)
+                sa = self._operand(inst.src_a, dt)
+                sb = self._operand(inst.src_b, dt)
+                sc = self._operand(inst.src_c, dt)
+                return guard + self._assign(inst.dest, f"{sa} * {sb} + {sc}", dt)
+            fn = "fma" if str(dt).lower() == "f64" else "fmaf"
+            sa = self._operand(inst.src_a, dt)
+            sb = self._operand(inst.src_b, dt)
+            sc = self._operand(inst.src_c, dt)
+            return guard + self._assign(inst.dest, f"{fn}({sa}, {sb}, {sc})", dt)
+
+        elif isinstance(inst, VectorFmaInst):
+            dest = self._resolve_operand(inst.dest)
+            sa = self._resolve_operand(inst.src_a)
+            sb = self._resolve_operand(inst.src_b)
+            sc = self._resolve_operand(inst.src_c)
+            return f"{guard}{dest} = __fma2_rn({sa}, {sb}, {sc});"
+
+        elif isinstance(inst, Lop3Inst):
+            dest = self._resolve_operand(inst.dest)
+            s1 = self._resolve_operand(inst.src1)
+            s2 = self._resolve_operand(inst.src2)
+            s3 = self._resolve_operand(inst.src3)
+            expr = self._emit_lop3_expr(s1, s2, s3, inst.lut)
+            return f"{guard}{dest} = {expr};"
 
         elif isinstance(inst, CompareInst):
-            dest = self._clean_reg_name(inst.dest)
-            s1 = self._clean_reg_name(inst.src1)
-            s2 = self._clean_reg_name(inst.src2)
+            dest = self._resolve_operand(inst.dest)
+            dt = getattr(inst, "data_type", None)
+            s1 = self._operand(inst.src1, dt, cast_int=True)
+            s2 = self._operand(inst.src2, dt, cast_int=True)
             cond_map = {
-                "eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="
+                "eq": "==", "equ": "==", "ne": "!=", "neu": "!=",
+                "lt": "<", "ltu": "<", "lo": "<", "le": "<=", "leu": "<=", "ls": "<=",
+                "gt": ">", "gtu": ">", "hi": ">", "ge": ">=", "geu": ">=", "hs": ">="
             }
             sym = cond_map.get(inst.cond, "==")
             return f"{guard}{dest} = ({s1} {sym} {s2});"
 
         elif isinstance(inst, ConvertInst):
-            dest = self._clean_reg_name(inst.dest)
-            src = self._clean_reg_name(inst.src)
-            if "%tid.x" in src:
-                src = "tid_x"
-            elif "%ctaid.x" in src:
-                src = "ctaid_x"
-            elif "%ntid.x" in src:
-                src = "ntid_x"
-            return f"{guard}{dest} = {src};"
+            if self._clean_reg_name(inst.dest) in self._ptr_regs:
+                return f"{guard}{self._resolve_operand(inst.dest)} = {self._resolve_operand(inst.src)};"
+            src = self._operand(inst.src, inst.from_type, cast_int=True)
+            if _num(inst.from_type) and _num(inst.to_type) and str(inst.from_type).lower() != str(inst.to_type).lower():
+                src = f"(({self._map_type(inst.to_type)})({src}))"
+            return guard + self._assign(inst.dest, src, inst.to_type)
+
+        elif isinstance(inst, BranchInst):
+            target_clean = self._clean_label(inst.target)
+            return f"{guard}goto {target_clean};"
 
         elif isinstance(inst, BarrierInst):
             return f"{guard}__syncthreads();"
 
         elif isinstance(inst, SubgroupShuffleInst):
-            dest = self._clean_reg_name(inst.dest)
-            src = self._clean_reg_name(inst.src)
+            dest = self._resolve_operand(inst.dest)
+            src = self._resolve_operand(inst.src)
             delta = inst.delta_or_lane
             width = inst.width
             if inst.mode == "bfly":
@@ -171,43 +515,243 @@ class HIPBackend:
             return f"{guard}{dest} = __shfl({src}, {delta}, {width});"
 
         elif isinstance(inst, SubgroupBallotInst):
-            dest = self._clean_reg_name(inst.dest)
-            p = self._clean_reg_name(inst.pred)
+            dest = self._resolve_operand(inst.dest)
+            p = self._resolve_operand(inst.pred)
+            mode = getattr(inst, "mode", "ballot")
+            if mode == "all":
+                return f"{guard}{dest} = __all({p});"
+            elif mode == "any":
+                return f"{guard}{dest} = __any({p});"
+            elif mode == "uni":
+                return f"{guard}{dest} = (__all({p}) || !__any({p}));"
             return f"{guard}{dest} = __ballot({p});"
 
+        elif isinstance(inst, SubgroupReduceInst):
+            dest = self._resolve_operand(inst.dest)
+            src = self._resolve_operand(inst.src)
+            op_map = {"add": "+", "min": "min", "max": "max", "and": "&", "or": "|", "xor": "^"}
+            sym = op_map.get(inst.op, "+")
+            comb = f"{dest} = {sym}({dest}, __shfl_xor({dest}, offset, {inst.width}));" if sym in {"min", "max"} else f"{dest} = {dest} {sym} __shfl_xor({dest}, offset, {inst.width});"
+            return f"{guard}{{ {dest} = {src}; for (int offset = {inst.width} >> 1; offset > 0; offset >>= 1) {{ {comb} }} }}"
+
+        elif isinstance(inst, AsyncCopyInst):
+            dst = self._clean_reg_name(inst.dst_shared)
+            src = self._clean_reg_name(inst.src_global)
+            return f"{guard}{dst}[tid_x] = {src}[global_idx]; /* cp.async {inst.bytes_count}B */"
+
+        elif isinstance(inst, AsyncWaitInst):
+            if inst.kind in {"wait_group", "wait_all", "mbarrier_test_wait"}:
+                return f"{guard}__syncthreads(); /* {inst.kind} */"
+            return f"{guard}/* {inst.kind} */;"
+
         elif isinstance(inst, CooperativeMatrixLoadInst):
-            dest = self._clean_reg_name(inst.dest_frag)
+            dest = self._resolve_operand(inst.dest_frag)
             ptr = self._clean_reg_name(inst.ptr)
             return f"{guard}rocwmma::load_matrix_sync({dest}, {ptr}, {inst.stride});"
 
         elif isinstance(inst, CooperativeMatrixMulAddInst):
-            dest = self._clean_reg_name(inst.dest_frag)
-            fa = self._clean_reg_name(inst.frag_a)
-            fb = self._clean_reg_name(inst.frag_b)
-            fc = self._clean_reg_name(inst.frag_c)
+            dest = self._resolve_operand(inst.dest_frag)
+            fa = self._resolve_operand(inst.frag_a)
+            fb = self._resolve_operand(inst.frag_b)
+            fc = self._resolve_operand(inst.frag_c)
             return f"{guard}rocwmma::mma_sync({dest}, {fa}, {fb}, {fc});"
 
         elif isinstance(inst, CooperativeMatrixStoreInst):
-            src = self._clean_reg_name(inst.src_frag)
+            src = self._resolve_operand(inst.src_frag)
             ptr = self._clean_reg_name(inst.ptr)
-            return f"{guard}rocwmma::store_matrix_sync({ptr}, {src}, {inst.stride}, rocwmma::mem_row_major);"
+            layout_arg = "rocwmma::mem_col_major" if inst.layout == "col_major" else "rocwmma::mem_row_major"
+            return f"{guard}rocwmma::store_matrix_sync({ptr}, {src}, {inst.stride}, {layout_arg});"
 
         elif isinstance(inst, ReturnInst):
             return f"{guard}return;"
 
         return ""
 
+    def _address_regs(self, kernel: Kernel) -> set:
+        """Clean names of the registers the host simulator treats as absolute
+        addresses ("computed"): results of arithmetic (BinaryOp, FMA) and copies
+        of them (mov/cvt, selp, st.param). A load, store or atomic through one
+        uses the byte address as it is; through any other register the thread's
+        index is implicit, as in the project's PTX dialect."""
+        comp: set = set()
+        changed = True
+        while changed:
+            changed = False
+            for block in kernel.blocks:
+                for inst in block.instructions:
+                    dest = None
+                    if isinstance(inst, (BinaryOpInst, FusedMultiplyAddInst)):
+                        dest = inst.dest
+                    elif isinstance(inst, ConvertInst) and self._clean_reg_name(inst.src) in comp:
+                        dest = inst.dest
+                    elif isinstance(inst, SelectInst) and (
+                        self._clean_reg_name(inst.src1) in comp or self._clean_reg_name(inst.src2) in comp
+                    ):
+                        dest = inst.dest
+                    elif (isinstance(inst, StoreInst) and inst.space == AddressSpace.PARAM
+                          and self._clean_reg_name(inst.src) in comp):
+                        dest = inst.ptr
+                    if dest is not None:
+                        c = self._clean_reg_name(dest)
+                        if c not in comp:
+                            comp.add(c)
+                            changed = True
+        return comp
+
+    def _operand(self, op: str, want: Any = None, cast_int: bool = False) -> str:
+        """`op` as a C expression of type `want`: a pointer used as a number becomes
+        uint64_t, a float kept in an integer register (or the reverse) has its bits
+        reinterpreted, a hex-float literal in an integer context keeps its bits,
+        and with `cast_int` an integer register is cast to the instruction's type
+        (signedness matters for compares, shifts, division, min/max, widening)."""
+        s = op.strip()
+        c = self._clean_reg_name(s)
+        if s in self._addr_syms or c in self._ptr_regs:
+            return f"((uint64_t)(uintptr_t){c})"
+        w = _num(want)
+        if w is None:
+            return self._resolve_operand(op)
+        rt = _num(self._regs.get(s))
+        if w[0]:
+            if rt is not None and not rt[0] and rt[1] == w[1]:
+                return _as_float(c, w[1])
+            return self._resolve_operand(op)
+        if w[1] == 32 and s[:2] in ("0f", "0F") and len(s) == 10 and _is_hex(s[2:]):
+            return f"0x{s[2:]}u"
+        if w[1] == 64 and s[:2] in ("0d", "0D") and len(s) == 18 and _is_hex(s[2:]):
+            return f"0x{s[2:]}ull"
+        if rt is not None and rt[0] and rt[1] == w[1]:
+            return _as_bits(c, w[1])
+        if cast_int and rt is not None and not rt[0] and self._map_type(self._regs[s]) != self._map_type(want):
+            return f"(({self._map_type(want)}){c})"
+        return self._resolve_operand(op)
+
+    def _assign(self, dest: str, expr: str, rtype: Any) -> str:
+        """`dest = expr;`, reinterpreting the bits when a float result goes to an
+        integer register of the same width, or an integer result to a float one."""
+        dt = _num(self._regs.get(dest.strip()))
+        r = _num(rtype)
+        if dt is not None and r is not None and dt[1] == r[1] and dt[0] != r[0]:
+            expr = _as_float(expr, dt[1]) if dt[0] else _as_bits(expr, dt[1])
+        return f"{self._resolve_operand(dest)} = {expr};"
+
+    def _wide_type(self, dtype: Any, dest: str) -> Optional[str]:
+        """C type of a widening multiply's product (mul.wide / mad.wide: the
+        destination register is twice the operand width), else None."""
+        n = _num(dtype)
+        d = _num(self._regs.get(dest.strip()))
+        if n is None or n[0] or d is None or d[0] or d[1] != 2 * n[1]:
+            return None
+        return self._map_type(("s" if str(dtype).lower().startswith("s") else "u") + str(2 * n[1]))
+
+    def _is_int_reg(self, ptr: str) -> bool:
+        """An integer register used as an address (not a typed pointer): the
+        thread index is implicit, as for a pointer register."""
+        s = ptr.strip()
+        n = _num(self._regs.get(s))
+        return n is not None and not n[0] and self._clean_reg_name(s) not in self._ptr_regs
+
+    def _indexed(self, ctype: str, base: str, off: int) -> str:
+        """The thread's element at byte address `base + off`."""
+        addr = f"{base} + {off}" if off else base
+        return f"(*(({ctype}*)(uintptr_t)({addr}) + global_idx))"
+
+    def _shared_bytes(self, clean_ptr: str, inst: Instruction, ctype: str,
+                      shared_counts: Dict[str, int]) -> Optional[str]:
+        """A shared array accessed at another width than its element type (clang's
+        `.b8 tile[128]` read as .b32) is addressed in bytes, as the simulator does."""
+        ebits = self._shared_bits.get(clean_ptr)
+        abits = getattr(inst.data_type, "bitwidth", 32)
+        if ebits is None or ebits == abits:
+            return None
+        parts = [f"(uint8_t*){clean_ptr}"]
+        if inst.offset:
+            parts.append(str(inst.offset))
+        if shared_counts.get(clean_ptr, 0) != 1:
+            parts.append(f"tid_x * {max(1, abits // 8)}")
+        return f"(*(({ctype}*)({' + '.join(parts)})))"
+
+    def _resolve_operand(self, op: str) -> str:
+        if op in self.SPECIAL_REGS:
+            return self.SPECIAL_REGS[op]
+        # PTX Hex Float Literals (0fXXXXXXXX or 0dXXXXXXXXXXXXXXXX)
+        if (op.startswith("0f") or op.startswith("0F")) and len(op) == 10:
+            try:
+                val = struct.unpack(">f", bytes.fromhex(op[2:]))[0]
+                if math.isnan(val):
+                    return "__builtin_nanf(\"\")"
+                elif math.isinf(val):
+                    return "(__builtin_inff())" if val > 0 else "(-__builtin_inff())"
+                else:
+                    s = f"{val}"
+                    if "." not in s and "e" not in s:
+                        s += ".0"
+                    return f"{s}f"
+            except Exception:
+                pass
+        if (op.startswith("0d") or op.startswith("0D")) and len(op) == 18:
+            try:
+                val = struct.unpack(">d", bytes.fromhex(op[2:]))[0]
+                if math.isnan(val):
+                    return "__builtin_nan(\"\")"
+                elif math.isinf(val):
+                    return "(__builtin_inf())" if val > 0 else "(-__builtin_inf())"
+                else:
+                    s = f"{val}"
+                    if "." not in s and "e" not in s:
+                        s += ".0"
+                    return s
+            except Exception:
+                pass
+        return self._clean_reg_name(op)
+
+    def _clean_label(self, label: str) -> str:
+        cleaned = self._clean_reg_name(label)
+        if cleaned and cleaned[0].isdigit():
+            cleaned = "lbl_" + cleaned
+        return cleaned
+
     def _clean_reg_name(self, name: str) -> str:
         """Strip %, brackets, and special symbols to make valid C++ identifier."""
+        if name in self.SPECIAL_REGS:
+            return self.SPECIAL_REGS[name]
         return name.replace("%", "r_").replace(".", "_").replace("$", "_").replace("[", "").replace("]", "").strip()
+
+    def _emit_lop3_expr(self, a: str, b: str, c: str, lut: int) -> str:
+        """Synthesize HIP C++ bitwise logic from 8-bit truth table LUT."""
+        if lut == 0xEA:
+            return f"(({a} & {b}) | {c})"
+        if lut == 0xAE:
+            return f"(((~{a}) & ({b} | {c})) | ({a} & {c}))"
+        if lut == 0x3C:
+            return f"({a} ^ {b})"
+        if lut == 0x00:
+            return "0u"
+        if lut == 0xFF:
+            return "(~0u)"
+        terms = []
+        for i in range(8):
+            if (lut >> i) & 1:
+                ta = a if (i & 4) else f"(~{a})"
+                tb = b if (i & 2) else f"(~{b})"
+                tc = c if (i & 1) else f"(~{c})"
+                terms.append(f"({ta} & {tb} & {tc})")
+        return " | ".join(terms) if terms else "0u"
 
     def _map_type(self, t: Any) -> str:
         name = str(t).lower()
         mapping = {
             "f16": "__half", "f32": "float", "f64": "double",
+            "e4m3": "uint8_t", "e5m2": "uint8_t",
             "s8": "int8_t", "s16": "int16_t", "s32": "int", "s64": "int64_t",
             "u8": "uint8_t", "u16": "uint16_t", "u32": "unsigned int", "u64": "uint64_t",
             "b8": "uint8_t", "b16": "uint16_t", "b32": "unsigned int", "b64": "uint64_t",
-            "pred": "bool"
+            "pred": "bool",
+            "bf16x2": "__half2", "f16x2": "__half2",
+            "e4m3x2": "uint16_t", "e5m2x2": "uint16_t",
+            "f32x2": "float2", "f32x4": "float4",
+            "u32x2": "uint2", "u32x4": "uint4",
+            "b32x2": "uint2", "b32x4": "uint4",
+            "s32x2": "int2", "s32x4": "int4"
         }
         return mapping.get(name, "unsigned int")

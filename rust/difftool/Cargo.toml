@@ -1,0 +1,16 @@
+[package]
+name = "ct-diff"
+version = "0.1.0"
+edition = "2021"
+description = "Entry points the differential harness calls (fatbin/asm unpacking, driver op scripts)"
+license = "MIT"
+authors = ["Josh"]
+publish = false
+
+[[bin]]
+name = "ct-diff"
+path = "src/main.rs"
+
+[dependencies]
+cuda_translator = { path = ".." }
+serde_json = "1"

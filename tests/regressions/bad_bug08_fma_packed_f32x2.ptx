@@ -1,0 +1,8 @@
+.version 7.8
+.target sm_80
+.visible .entry k(.param .u64 p)
+{
+    .reg .b64 %rd<5>;
+    fma.rn.f32x2 %rd1, %rd2, %rd3, %rd4;
+    ret;
+}

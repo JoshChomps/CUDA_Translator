@@ -1,0 +1,19 @@
+.version 7.8
+.target sm_80
+.visible .entry two_ptrs(.param .u64 a_ptr, .param .u64 b_ptr, .param .u64 out_ptr)
+{
+    .reg .f32 %f<8>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [a_ptr];
+    ld.param.u64 %rd1, [b_ptr];
+    ld.param.u64 %rd2, [out_ptr];
+    ld.global.f32 %f0, [%rd0];
+    ld.global.f32 %f1, [%rd0 + 4];
+    ld.global.f32 %f2, [%rd1 + 8];
+    ld.global.f32 %f3, [%rd1 + 12];
+    add.f32 %f4, %f0, %f1;
+    add.f32 %f5, %f2, %f3;
+    add.f32 %f6, %f4, %f5;
+    st.global.f32 [%rd2], %f6;
+    ret;
+}

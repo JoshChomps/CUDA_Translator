@@ -44,12 +44,13 @@ class PTXLexer:
     TOKEN_SPEC = [
         ("COMMENT_LINE", r"//[^\n]*"),
         ("COMMENT_BLOCK", r"/\*[\s\S]*?\*/"),
-        ("PREDICATE", r"@!?%[a-zA-Z0-9_]+"),
+        ("PREDICATE", r"@!?%[a-zA-Z0-9_.$]+"),
         ("DIRECTIVE", r"\.[a-zA-Z0-9_]+"),
-        ("HEX_INT", r"0[xX][0-9a-fA-F]+"),
-        ("FLOAT", r"[+-]?[0-9]+\.[0-9]+(?:[eE][+-]?[0-9]+)?"),
-        ("INT", r"[+-]?[0-9]+"),
-        ("IDENTIFIER", r"[%$]?[a-zA-Z_][a-zA-Z0-9_.]*|<[0-9]+>"),
+        ("HEX_FLOAT", r"0[fFdD][0-9a-fA-F]+"),
+        ("HEX_INT", r"[+-]?0[xX][0-9a-fA-F]+[uUlL]*"),  # signed, so `[%rd0+0x10]` lexes `+0x10` as one number
+        ("FLOAT", r"[+-]?(?:[0-9]+\.[0-9]+|[0-9]+(?=[eE]))(?:[eE][+-]?[0-9]+)?"),
+        ("INT", r"[+-]?[0-9]+[uUlL]*"),
+        ("IDENTIFIER", r"[%$][a-zA-Z0-9_.$]+(?:<[0-9]+>)?|[a-zA-Z_][a-zA-Z0-9_.$]*(?:<[0-9]+>)?|<[0-9]+>"),
         ("STRING", r'"[^"\\]*(?:\\.[^"\\]*)*"'),
         ("COMMA", r","),
         ("SEMICOLON", r";"),
@@ -96,7 +97,7 @@ class PTXLexer:
                 tokens.append(Token(TokenType.DIRECTIVE, val, line, col))
             elif kind == "PREDICATE":
                 tokens.append(Token(TokenType.PREDICATE, val, line, col))
-            elif kind in {"HEX_INT", "INT", "FLOAT"}:
+            elif kind in {"HEX_INT", "HEX_FLOAT", "INT", "FLOAT"}:
                 tokens.append(Token(TokenType.NUMBER, val, line, col))
             elif kind == "IDENTIFIER":
                 tokens.append(Token(TokenType.IDENTIFIER, val, line, col))
